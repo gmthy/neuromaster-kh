@@ -1,0 +1,2646 @@
+<!DOCTYPE html>
+<html lang="km" class="light"><head>
+<script data-gemini-client-app-runtime="true" data-bard-client-injected="true">(function() {
+  // Rate limit: cap messages per 1000ms window to avoid freezing parent window on infinite log loops
+  var MAX_MESSAGES_PER_SEC = 100;
+  var windowStart = Date.now();
+  var sentCount = 0;
+  function postToParent(msg) {
+    var now = Date.now();
+    if (now - windowStart >= 1000) {
+      windowStart = now;
+      sentCount = 0;
+    }
+    if (sentCount >= MAX_MESSAGES_PER_SEC) {
+      return;
+    }
+    sentCount++;
+    window.parent.postMessage(msg, '*');
+  }
+
+  // 1. Console & Error Interception
+  var originalConsoleLog = console.log;
+  var originalConsoleWarn = console.warn;
+  var originalConsoleError = console.error;
+
+  function stringifyArg(arg) {
+    if (arg instanceof Error) {
+      return arg.message || String(arg);
+    }
+    if (typeof arg === 'object' && arg !== null) {
+      try {
+        return JSON.stringify(arg);
+      } catch (e) {
+        return '[Circular Object]';
+      }
+    }
+    return String(arg);
+  }
+
+  function stringifyArgs(args) {
+    var parts = [];
+    for (var i = 0; i < args.length; i++) {
+      parts.push(stringifyArg(args[i]));
+    }
+    return parts.join(' ');
+  }
+
+  function getErrorDetails(err) {
+    if (err instanceof Error) {
+      return {
+        message: err.message || String(err),
+        name: err.name || 'Error',
+        stack: err.stack || null
+      };
+    }
+    try {
+      return {
+        message: typeof err === 'string' ? err : JSON.stringify(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    } catch (e) {
+      return {
+        message: String(err),
+        name: 'UnknownErrorType',
+        stack: null
+      };
+    }
+  }
+
+  console.log = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'log',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleLog) {
+      originalConsoleLog.apply(console, args);
+    }
+  };
+
+  console.warn = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var message = stringifyArgs(args);
+    postToParent({
+      type: 'log',
+      level: 'warn',
+      message: message,
+      timestamp: Date.now()
+    });
+    if (originalConsoleWarn) {
+      originalConsoleWarn.apply(console, args);
+    }
+  };
+
+  console.error = function() {
+    var args = Array.prototype.slice.call(arguments);
+    var errArg = null;
+    for (var i = 0; i < args.length; i++) {
+      if (args[i] instanceof Error || (args[i] && typeof args[i] === 'object' && 'stack' in args[i])) {
+        errArg = args[i];
+        break;
+      }
+    }
+    var first = args[0];
+    var details = getErrorDetails(errArg || first);
+    var name = first instanceof Error ? getErrorDetails(first).name : 'ConsoleLoggedError';
+    var message = args.length > 1 ? stringifyArgs(args) : details.message;
+    postToParent({
+      type: 'error',
+      source: 'CONSOLE_ERROR',
+      message: message,
+      name: name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+    if (originalConsoleError) {
+      originalConsoleError.apply(console, args);
+    }
+  };
+
+  window.addEventListener('error', function(event) {
+    var details = event.error ? getErrorDetails(event.error) : {
+      message: event.message || 'Script error',
+      name: 'GlobalError',
+      stack: null
+    };
+    postToParent({
+      type: 'error',
+      source: 'global',
+      message: details.message,
+      name: details.name,
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  window.addEventListener('unhandledrejection', function(event) {
+    var details = getErrorDetails(event.reason);
+    postToParent({
+      type: 'error',
+      source: 'unhandledrejection',
+      message: details.message || 'Unhandled Promise Rejection',
+      name: details.name || 'UnhandledRejection',
+      stack: details.stack,
+      timestamp: Date.now()
+    });
+  });
+
+  // 2. Prevent Scroll Chaining
+(function() {
+  if (window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__) {
+    return;
+  }
+  window.__GEMINI_SCROLL_CHAINING_GUARD_INSTALLED__ = true;
+
+  var SCROLL_KEYS = {
+    'ArrowUp': 1, 'ArrowDown': 1, 'ArrowLeft': 1, 'ArrowRight': 1,
+    ' ': 1, 'Spacebar': 1, 'PageUp': 1, 'PageDown': 1, 'Home': 1, 'End': 1
+  };
+  var HORIZONTAL_KEYS = { 'ArrowLeft': 1, 'ArrowRight': 1 };
+  var SPACE_KEYS = { ' ': 1, 'Spacebar': 1 };
+  var INTERACTIVE_SPACE_SELECTOR =
+    "button, a, summary, [role='button'], [role='checkbox'], [role='tab'], [role='switch'], [role='menuitem'], [role='option'], [role='radio'], [role='slider']";
+
+  function isTextEntryTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    return tagName === 'INPUT' || tagName === 'TEXTAREA' ||
+      tagName === 'SELECT' || target.isContentEditable === true;
+  }
+
+  function isInteractiveSpaceTarget(target) {
+    if (!target) return false;
+    var tagName = target.tagName;
+    if (tagName === 'BUTTON' || tagName === 'A' || tagName === 'SUMMARY') {
+      return true;
+    }
+    return typeof target.closest === 'function' && Boolean(target.closest(INTERACTIVE_SPACE_SELECTOR));
+  }
+
+  function canScroll(node, horizontal) {
+    var overflows = horizontal ? node.scrollWidth > node.clientWidth
+                               : node.scrollHeight > node.clientHeight;
+    if (!overflows) return false;
+    var style = window.getComputedStyle(node);
+    var overflow = horizontal ? style.overflowX : style.overflowY;
+    return overflow === 'auto' || overflow === 'scroll';
+  }
+
+  function hasScrollableAncestor(target, horizontal) {
+    var node = target;
+    while (node && node !== document.documentElement) {
+      if (canScroll(node, horizontal)) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function rootCanScroll(horizontal) {
+    var scroller = document.scrollingElement || document.documentElement;
+    if (!scroller) return false;
+    return horizontal ? scroller.scrollWidth > window.innerWidth + 1
+                      : scroller.scrollHeight > window.innerHeight + 1;
+  }
+
+  window.addEventListener('keydown', function(event) {
+    if (!SCROLL_KEYS[event.key]) return;
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.metaKey || event.ctrlKey) return;
+    if (isTextEntryTarget(event.target)) return;
+    if (SPACE_KEYS[event.key] && isInteractiveSpaceTarget(event.target)) return;
+
+    var horizontal = !!HORIZONTAL_KEYS[event.key];
+    if (rootCanScroll(horizontal)) return;
+    if (hasScrollableAncestor(event.target, horizontal)) return;
+
+    event.preventDefault();
+  }, { passive: false });
+})();
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  var PROTOCOL_RELATIVE_RE = /^\/\/[^/\s\\]/;
+
+  function postBlocked(href) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(
+        {
+          type: 'blockedRelativeNavigation',
+          href: typeof href === 'string' ? href.slice(0, 200) : ''
+        },
+        '*'
+      );
+    }
+  }
+
+  function parseHttpUrl(raw) {
+    try {
+      var parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed;
+      }
+    } catch (err) {}
+    return null;
+  }
+
+  // SafeContentFrame runs on protocol 'blob:' with origin 'https://<hash>.scf.usercontent.goog'
+  // (or on 'https:' under unsafeDocumentWrite), so compare origin regardless of loc.protocol.
+  function isSameSandboxOriginHttpUrl(parsed) {
+    var loc = window.location;
+    return Boolean(loc && loc.origin && loc.origin !== 'null' && parsed.origin === loc.origin);
+  }
+
+  function isSameDocumentHashUrl(parsed) {
+    var loc = window.location;
+    if (!loc || !parsed.hash) {
+      return false;
+    }
+    return (
+      parsed.protocol === loc.protocol &&
+      parsed.origin === loc.origin &&
+      parsed.pathname === loc.pathname &&
+      parsed.search === loc.search
+    );
+  }
+
+  // Action-less forms and href="" resolve to the current blob: URL (plus a query string for GET),
+  // which cannot be re-fetched and lands on an error page instead of reloading the preview.
+  function isCurrentBlobDocumentUrl(parsed) {
+    var loc = window.location;
+    if (!loc || loc.protocol !== 'blob:' || parsed.protocol !== 'blob:') {
+      return false;
+    }
+    var currentHref = typeof loc.href === 'string' ? loc.href : '';
+    return parsed.href.split(/[?#]/)[0] === currentHref.split(/[?#]/)[0];
+  }
+
+  function getExternalBaseUrl() {
+    var baseEl = document.querySelector('base[href]');
+    if (!baseEl) {
+      return null;
+    }
+    var rawBase = (baseEl.getAttribute('href') || '').trim();
+    if (!rawBase) {
+      return null;
+    }
+    var candidate = PROTOCOL_RELATIVE_RE.test(rawBase) ? 'https:' + rawBase : rawBase;
+    var parsed = parseHttpUrl(candidate);
+    if (!parsed || isSameSandboxOriginHttpUrl(parsed)) {
+      return null;
+    }
+    return parsed;
+  }
+
+  function getTargetElement(target) {
+    if (!target) {
+      return null;
+    }
+    return target.nodeType === 1 ? target : target.parentElement || null;
+  }
+
+  function isPrimaryUnmodifiedClick(event) {
+    return (
+      (typeof event.button !== 'number' || event.button === 0) &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    );
+  }
+
+  function openExternalUrl(url) {
+    if (typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function handleExternalOrSameOriginHttp(event, rawHref, parsed, targetAttr, forceOpenInNewTab) {
+    if (isSameDocumentHashUrl(parsed)) {
+      return;
+    }
+    if (isSameSandboxOriginHttpUrl(parsed)) {
+      event.preventDefault();
+      postBlocked(rawHref);
+      return;
+    }
+    if ((forceOpenInNewTab || targetAttr !== '_blank') && isPrimaryUnmodifiedClick(event)) {
+      event.preventDefault();
+      openExternalUrl(parsed.href);
+    }
+  }
+
+  // Bubble phase on window so guest SPA routers and document click listeners that call
+  // event.preventDefault() run before this fallback intercepts the navigation.
+  window.addEventListener('click', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element || typeof element.closest !== 'function') {
+      return;
+    }
+    var anchor = element.closest('a[href], area[href]');
+    if (!anchor || anchor.hasAttribute('download')) {
+      return;
+    }
+    var rawHref = (anchor.getAttribute('href') || '').trim();
+    // Empty href="" is a cross-document navigation to the current document (or <base href>), so it
+    // falls through to the external-base / blocked handling below instead of returning early.
+    if (rawHref.charAt(0) === '#') {
+      return;
+    }
+    var targetAttr = (anchor.getAttribute('target') || '').trim().toLowerCase();
+    var isBlob = Boolean(window.location && window.location.protocol === 'blob:');
+
+    if (PROTOCOL_RELATIVE_RE.test(rawHref)) {
+      var protoUrl = parseHttpUrl('https:' + rawHref);
+      if (protoUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, protoUrl, targetAttr, isBlob);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawHref)) {
+      var scheme = rawHref.slice(0, rawHref.indexOf(':') + 1).toLowerCase();
+      if (scheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawHref);
+        return;
+      }
+      if (scheme !== 'http:' && scheme !== 'https:') {
+        return;
+      }
+      var httpUrl = parseHttpUrl(rawHref);
+      if (httpUrl) {
+        handleExternalOrSameOriginHttp(event, rawHref, httpUrl, targetAttr, false);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedExternal = new URL(rawHref, externalBase.href);
+        if (resolvedExternal.protocol === 'http:' || resolvedExternal.protocol === 'https:') {
+          if (targetAttr !== '_blank' && isPrimaryUnmodifiedClick(event)) {
+            event.preventDefault();
+            openExternalUrl(resolvedExternal.href);
+          }
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawHref);
+  });
+
+  // Bubble-phase submit fallback so relative/same-origin/actionless <form> submissions are blocked
+  // on browsers without Navigation API and on target="_blank" forms while preserving SPA onSubmit
+  // handlers that call event.preventDefault() and in-document method="dialog" forms.
+  window.addEventListener('submit', function(event) {
+    if (event.defaultPrevented) {
+      return;
+    }
+    var element = getTargetElement(event.target);
+    if (!element) {
+      return;
+    }
+    var form =
+      element.tagName && element.tagName.toUpperCase() === 'FORM'
+        ? element
+        : typeof element.closest === 'function'
+          ? element.closest('form')
+          : null;
+    if (!form || typeof form.getAttribute !== 'function') {
+      return;
+    }
+    var submitter = event.submitter;
+    var hasSubmitterMethod = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formmethod')
+    );
+    var method = (
+      (hasSubmitterMethod ? submitter.getAttribute('formmethod') : form.getAttribute('method')) || ''
+    )
+      .trim()
+      .toLowerCase();
+    if (method === 'dialog') {
+      return;
+    }
+    var hasSubmitterAction = Boolean(
+      submitter && typeof submitter.hasAttribute === 'function' && submitter.hasAttribute('formaction')
+    );
+    var rawAction = (
+      (hasSubmitterAction ? submitter.getAttribute('formaction') : form.getAttribute('action')) || ''
+    ).trim();
+
+    if (PROTOCOL_RELATIVE_RE.test(rawAction)) {
+      var protoActionUrl = parseHttpUrl('https:' + rawAction);
+      if (protoActionUrl && isSameSandboxOriginHttpUrl(protoActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    if (SCHEME_RE.test(rawAction)) {
+      var actionScheme = rawAction.slice(0, rawAction.indexOf(':') + 1).toLowerCase();
+      if (actionScheme === 'file:') {
+        event.preventDefault();
+        postBlocked(rawAction);
+        return;
+      }
+      if (actionScheme !== 'http:' && actionScheme !== 'https:') {
+        return;
+      }
+      var httpActionUrl = parseHttpUrl(rawAction);
+      if (httpActionUrl && isSameSandboxOriginHttpUrl(httpActionUrl)) {
+        event.preventDefault();
+        postBlocked(rawAction);
+      }
+      return;
+    }
+
+    var externalBase = getExternalBaseUrl();
+    if (externalBase) {
+      try {
+        var resolvedAction = new URL(rawAction, externalBase.href);
+        if (
+          (resolvedAction.protocol === 'http:' || resolvedAction.protocol === 'https:') &&
+          !isSameSandboxOriginHttpUrl(resolvedAction)
+        ) {
+          return;
+        }
+      } catch (err) {}
+    }
+
+    event.preventDefault();
+    postBlocked(rawAction);
+  });
+
+  // Defense-in-depth for cross-document relative navigations that bypass click/submit (for example
+  // programmatic form.submit() or clicks whose propagation was stopped without preventDefault).
+  if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+    window.navigation.addEventListener('navigate', function(event) {
+      if (
+        event.defaultPrevented ||
+        !event.cancelable ||
+        event.hashChange ||
+        event.downloadRequest ||
+        event.navigationType === 'reload'
+      ) {
+        return;
+      }
+      var dest = event.destination;
+      if (!dest || dest.sameDocument) {
+        return;
+      }
+      var destUrl = typeof dest.url === 'string' ? dest.url.trim() : '';
+      var isBlockedDest = false;
+      if (!destUrl || destUrl === 'about:blank' || destUrl === 'about:blank#blocked') {
+        isBlockedDest = true;
+      } else {
+        try {
+          var parsedDest = new URL(destUrl);
+          if (
+            parsedDest.protocol === 'file:' ||
+            ((parsedDest.protocol === 'http:' || parsedDest.protocol === 'https:') &&
+              isSameSandboxOriginHttpUrl(parsedDest)) ||
+            isCurrentBlobDocumentUrl(parsedDest)
+          ) {
+            isBlockedDest = true;
+          }
+        } catch (err) {
+          isBlockedDest = true;
+        }
+      }
+      if (!isBlockedDest) {
+        return;
+      }
+      event.preventDefault();
+      var sourceEl = event.sourceElement;
+      var reportedHref = '';
+      if (sourceEl && typeof sourceEl.getAttribute === 'function') {
+        reportedHref = (
+          sourceEl.getAttribute('formaction') ||
+          sourceEl.getAttribute('href') ||
+          sourceEl.getAttribute('action') ||
+          ''
+        ).trim();
+        if (!reportedHref && sourceEl.form && typeof sourceEl.form.getAttribute === 'function') {
+          reportedHref = (sourceEl.form.getAttribute('action') || '').trim();
+        }
+      }
+      if (
+        !reportedHref &&
+        destUrl &&
+        destUrl.charAt(0) !== ':' &&
+        destUrl.indexOf('blob:') !== 0 &&
+        destUrl !== 'about:blank' &&
+        destUrl !== 'about:blank#blocked'
+      ) {
+        reportedHref = destUrl;
+      }
+      postBlocked(reportedHref);
+    });
+  }
+})();</script>
+<script data-bard-client-injected="true" data-gemini-inline-edit="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  document.addEventListener('input', function(event) {
+    var target = event.target;
+    if (
+      target &&
+      (target.isContentEditable === true ||
+        (typeof target.hasAttribute === 'function' && target.hasAttribute('contenteditable')))
+    ) {
+      if (!document.documentElement) {
+        return;
+      }
+      var clonedDoc = document.cloneNode(true);
+      var injectedScripts = clonedDoc.querySelectorAll('[data-bard-client-injected="true"]');
+      for (var i = 0; i < injectedScripts.length; i++) {
+        if (injectedScripts[i].parentNode) {
+          injectedScripts[i].parentNode.removeChild(injectedScripts[i]);
+        }
+      }
+      window.parent.postMessage(
+        {
+          type: 'inlineEdit',
+          html: '<!DOCTYPE html>\n' + clonedDoc.documentElement.outerHTML
+        },
+        '*'
+      );
+    }
+  });
+})();</script>
+<script data-bard-client-injected="true">(function() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return;
+  }
+  var OVERLAY_SELECTOR =
+    'dialog[open], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="combobox"][aria-expanded="true"]';
+
+  function isVisibleOverlay(element) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) {
+      return false;
+    }
+    if (window.getComputedStyle(element).visibility === 'hidden') {
+      return false;
+    }
+    for (var cur = element; cur; cur = cur.parentElement) {
+      if (window.getComputedStyle(cur).display === 'none') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasOpenOverlay() {
+    var candidates = document.querySelectorAll(OVERLAY_SELECTOR);
+    for (var i = 0; i < candidates.length; i++) {
+      if (isVisibleOverlay(candidates[i])) {
+        return true;
+      }
+    }
+    try {
+      if (document.querySelector('[popover]:popover-open')) {
+        return true;
+      }
+    } catch (err) {}
+    return false;
+  }
+
+  function isNonEmptySearchInput(target) {
+    return Boolean(target) &&
+      target.tagName === 'INPUT' &&
+      typeof target.type === 'string' &&
+      target.type.toLowerCase() === 'search' &&
+      typeof target.value === 'string' &&
+      target.value.length > 0;
+  }
+
+  function hasTextSelection() {
+    var selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+    return Boolean(selection) && !selection.isCollapsed && String(selection.toString()).trim().length > 0;
+  }
+
+  function isPlainEscape(event) {
+    return event.key === 'Escape' &&
+      !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      !event.isComposing && !event.repeat && event.keyCode !== 229;
+  }
+
+  var blockedOnCapture = false;
+  window.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      blockedOnCapture =
+        hasOpenOverlay() || isNonEmptySearchInput(event.target) || hasTextSelection();
+    }
+  }, { capture: true });
+
+  window.addEventListener('keydown', function(event) {
+    if (!isPlainEscape(event) || event.defaultPrevented || blockedOnCapture) {
+      return;
+    }
+    setTimeout(function() {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: 'escapeKey' }, '*');
+      }
+    }, 0);
+  });
+})();</script>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NeuroMaster KH — ប្រព័ន្ធសិក្សា និងហ្គេមសំណួរប្រព័ន្ធប្រសាទ</title>
+
+  <!-- Google Fonts: Kantumruy Pro (Khmer) + Plus Jakarta Sans (Latin) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+  <link href="https://fonts.googleapis.com/css2?family=Kantumruy+Pro:wght@400;500;600;700&amp;family=Plus+Jakarta+Sans:wght@500;600;700;800&amp;display=swap" rel="stylesheet">
+
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Kantumruy Pro"', '"Plus Jakarta Sans"', 'sans-serif'],
+            latin: ['"Plus Jakarta Sans"', '"Kantumruy Pro"', 'sans-serif'],
+          },
+          colors: {
+            brand: {
+              50: '#f0fdfa',
+              100: '#ccfbf1',
+              200: '#99f6e4',
+              400: '#2dd4bf',
+              500: '#14b8a6',
+              600: '#0d9488',
+              700: '#0f766e',
+              800: '#115e59',
+              900: '#134e4a',
+            }
+          }
+        }
+      }
+    };
+  </script>
+
+  <style>
+    :root {
+      --ring-circumference: 339.292;
+    }
+
+    body {
+      font-family: 'Kantumruy Pro', 'Plus Jakarta Sans', sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Subtle medical grid background */
+    .bg-medical-grid {
+      background-image: radial-gradient(rgba(13, 148, 136, 0.12) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+    .dark .bg-medical-grid {
+      background-image: radial-gradient(rgba(45, 212, 191, 0.08) 1px, transparent 1px);
+    }
+
+    /* Glassmorphism cards */
+    .glass-card {
+      background: rgba(255, 255, 255, 0.86);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+    .dark .glass-card {
+      background: rgba(15, 23, 42, 0.82);
+    }
+
+    /* Micro-animations */
+    @keyframes fadeSlideUp {
+      from { opacity: 0; transform: translateY(14px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .animate-fade-up {
+      animation: fadeSlideUp 0.35s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+
+    @keyframes popIn {
+      0% { transform: scale(0.92); opacity: 0; }
+      70% { transform: scale(1.03); }
+      100% { transform: scale(1); opacity: 1; }
+    }
+    .animate-pop {
+      animation: popIn 0.3s ease-out forwards;
+    }
+
+    @keyframes shake {
+      0%, 100% { transform: translateX(0); }
+      20% { transform: translateX(-5px); }
+      40% { transform: translateX(5px); }
+      60% { transform: translateX(-4px); }
+      80% { transform: translateX(4px); }
+    }
+    .animate-shake {
+      animation: shake 0.36s ease-in-out;
+    }
+
+    /* Custom scrollbar */
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.4); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.7); }
+
+    /* Accuracy ring transition */
+    #result-ring-circle {
+      transition: stroke-dashoffset 1s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+  </style>
+<style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:"Kantumruy Pro", "Plus Jakarta Sans", sans-serif;font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0, 0, 0, 0);white-space:nowrap;border-width:0}.pointer-events-none{pointer-events:none}.fixed{position:fixed}.absolute{position:absolute}.relative{position:relative}.sticky{position:sticky}.inset-0{inset:0px}.-bottom-10{bottom:-2.5rem}.-left-10{left:-2.5rem}.-right-10{right:-2.5rem}.-top-10{top:-2.5rem}.bottom-5{bottom:1.25rem}.left-1{left:0.25rem}.right-5{right:1.25rem}.top-0{top:0px}.top-1{top:0.25rem}.z-40{z-index:40}.z-50{z-index:50}.mx-auto{margin-left:auto;margin-right:auto}.mb-1{margin-bottom:0.25rem}.mb-2{margin-bottom:0.5rem}.mt-0\.5{margin-top:0.125rem}.mt-1{margin-top:0.25rem}.mt-1\.5{margin-top:0.375rem}.mt-6{margin-top:1.5rem}.mt-8{margin-top:2rem}.block{display:block}.flex{display:flex}.inline-flex{display:inline-flex}.grid{display:grid}.hidden{display:none}.h-1\.5{height:0.375rem}.h-10{height:2.5rem}.h-11{height:2.75rem}.h-12{height:3rem}.h-16{height:4rem}.h-2{height:0.5rem}.h-2\.5{height:0.625rem}.h-3{height:0.75rem}.h-36{height:9rem}.h-4{height:1rem}.h-48{height:12rem}.h-5{height:1.25rem}.h-6{height:1.5rem}.h-7{height:1.75rem}.h-auto{height:auto}.h-full{height:100%}.max-h-72{max-height:18rem}.min-h-screen{min-height:100vh}.w-10{width:2.5rem}.w-11{width:2.75rem}.w-12{width:3rem}.w-2{width:0.5rem}.w-3{width:0.75rem}.w-36{width:9rem}.w-4{width:1rem}.w-48{width:12rem}.w-5{width:1.25rem}.w-6{width:1.5rem}.w-7{width:1.75rem}.w-full{width:100%}.max-w-3xl{max-width:48rem}.max-w-5xl{max-width:64rem}.max-w-lg{max-width:32rem}.max-w-md{max-width:28rem}.max-w-xl{max-width:36rem}.flex-1{flex:1 1 0%}.shrink-0{flex-shrink:0}.-rotate-90{--tw-rotate:-90deg;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}@keyframes pulse{50%{opacity:.5}}.animate-pulse{animation:pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite}.cursor-pointer{cursor:pointer}.select-none{-webkit-user-select:none;user-select:none}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.grid-cols-6{grid-template-columns:repeat(6, minmax(0, 1fr))}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-start{align-items:flex-start}.items-center{align-items:center}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1{gap:0.25rem}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-2\.5{gap:0.625rem}.gap-3{gap:0.75rem}.gap-4{gap:1rem}.gap-5{gap:1.25rem}.gap-6{gap:1.5rem}.space-y-2 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.5rem * var(--tw-space-y-reverse))}.space-y-2\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.625rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.625rem * var(--tw-space-y-reverse))}.space-y-3 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.75rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.75rem * var(--tw-space-y-reverse))}.space-y-4 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1rem * var(--tw-space-y-reverse))}.space-y-5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem * var(--tw-space-y-reverse))}.space-y-6 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.5rem * var(--tw-space-y-reverse))}.overflow-hidden{overflow:hidden}.overflow-y-auto{overflow-y:auto}.rounded-2xl{border-radius:1rem}.rounded-3xl{border-radius:1.5rem}.rounded-full{border-radius:9999px}.rounded-lg{border-radius:0.5rem}.rounded-xl{border-radius:0.75rem}.border{border-width:1px}.border-2{border-width:2px}.border-b{border-bottom-width:1px}.border-t{border-top-width:1px}.border-amber-200\/70{border-color:rgb(253 230 138 / 0.7)}.border-emerald-200\/60{border-color:rgb(167 243 208 / 0.6)}.border-indigo-200\/60{border-color:rgb(199 210 254 / 0.6)}.border-indigo-200\/70{border-color:rgb(199 210 254 / 0.7)}.border-rose-200{--tw-border-opacity:1;border-color:rgb(254 205 211 / var(--tw-border-opacity, 1))}.border-rose-200\/70{border-color:rgb(254 205 211 / 0.7)}.border-slate-200{--tw-border-opacity:1;border-color:rgb(226 232 240 / var(--tw-border-opacity, 1))}.border-slate-200\/80{border-color:rgb(226 232 240 / 0.8)}.border-slate-300{--tw-border-opacity:1;border-color:rgb(203 213 225 / var(--tw-border-opacity, 1))}.border-teal-200\/60{border-color:rgb(153 246 228 / 0.6)}.border-teal-200\/70{border-color:rgb(153 246 228 / 0.7)}.border-teal-500\/40{border-color:rgb(20 184 166 / 0.4)}.border-white\/15{border-color:rgb(255 255 255 / 0.15)}.bg-amber-100{--tw-bg-opacity:1;background-color:rgb(254 243 199 / var(--tw-bg-opacity, 1))}.bg-amber-50{--tw-bg-opacity:1;background-color:rgb(255 251 235 / var(--tw-bg-opacity, 1))}.bg-emerald-100{--tw-bg-opacity:1;background-color:rgb(209 250 229 / var(--tw-bg-opacity, 1))}.bg-emerald-400{--tw-bg-opacity:1;background-color:rgb(52 211 153 / var(--tw-bg-opacity, 1))}.bg-emerald-400\/10{background-color:rgb(52 211 153 / 0.1)}.bg-emerald-50\/70{background-color:rgb(236 253 245 / 0.7)}.bg-emerald-500{--tw-bg-opacity:1;background-color:rgb(16 185 129 / var(--tw-bg-opacity, 1))}.bg-indigo-100{--tw-bg-opacity:1;background-color:rgb(224 231 255 / var(--tw-bg-opacity, 1))}.bg-indigo-50{--tw-bg-opacity:1;background-color:rgb(238 242 255 / var(--tw-bg-opacity, 1))}.bg-indigo-50\/70{background-color:rgb(238 242 255 / 0.7)}.bg-indigo-500{--tw-bg-opacity:1;background-color:rgb(99 102 241 / var(--tw-bg-opacity, 1))}.bg-orange-100{--tw-bg-opacity:1;background-color:rgb(255 237 213 / var(--tw-bg-opacity, 1))}.bg-rose-50{--tw-bg-opacity:1;background-color:rgb(255 241 242 / var(--tw-bg-opacity, 1))}.bg-rose-50\/80{background-color:rgb(255 241 242 / 0.8)}.bg-rose-500{--tw-bg-opacity:1;background-color:rgb(244 63 94 / var(--tw-bg-opacity, 1))}.bg-rose-600{--tw-bg-opacity:1;background-color:rgb(225 29 72 / var(--tw-bg-opacity, 1))}.bg-slate-100{--tw-bg-opacity:1;background-color:rgb(241 245 249 / var(--tw-bg-opacity, 1))}.bg-slate-200{--tw-bg-opacity:1;background-color:rgb(226 232 240 / var(--tw-bg-opacity, 1))}.bg-slate-200\/70{background-color:rgb(226 232 240 / 0.7)}.bg-slate-300{--tw-bg-opacity:1;background-color:rgb(203 213 225 / var(--tw-bg-opacity, 1))}.bg-slate-50{--tw-bg-opacity:1;background-color:rgb(248 250 252 / var(--tw-bg-opacity, 1))}.bg-slate-900{--tw-bg-opacity:1;background-color:rgb(15 23 42 / var(--tw-bg-opacity, 1))}.bg-slate-950\/35{background-color:rgb(2 6 23 / 0.35)}.bg-slate-950\/60{background-color:rgb(2 6 23 / 0.6)}.bg-teal-100{--tw-bg-opacity:1;background-color:rgb(204 251 241 / var(--tw-bg-opacity, 1))}.bg-teal-50{--tw-bg-opacity:1;background-color:rgb(240 253 250 / var(--tw-bg-opacity, 1))}.bg-teal-50\/70{background-color:rgb(240 253 250 / 0.7)}.bg-teal-600{--tw-bg-opacity:1;background-color:rgb(13 148 136 / var(--tw-bg-opacity, 1))}.bg-white{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.bg-white\/10{background-color:rgb(255 255 255 / 0.1)}.bg-white\/15{background-color:rgb(255 255 255 / 0.15)}.bg-white\/80{background-color:rgb(255 255 255 / 0.8)}.bg-gradient-to-br{background-image:linear-gradient(to bottom right, var(--tw-gradient-stops))}.bg-gradient-to-r{background-image:linear-gradient(to right, var(--tw-gradient-stops))}.from-emerald-400{--tw-gradient-from:#34d399 var(--tw-gradient-from-position);--tw-gradient-to:rgb(52 211 153 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-teal-50\/90{--tw-gradient-from:rgb(240 253 250 / 0.9) var(--tw-gradient-from-position);--tw-gradient-to:rgb(240 253 250 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-teal-500{--tw-gradient-from:#14b8a6 var(--tw-gradient-from-position);--tw-gradient-to:rgb(20 184 166 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-teal-600{--tw-gradient-from:#0d9488 var(--tw-gradient-from-position);--tw-gradient-to:rgb(13 148 136 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.from-teal-700{--tw-gradient-from:#0f766e var(--tw-gradient-from-position);--tw-gradient-to:rgb(15 118 110 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.via-teal-800{--tw-gradient-to:rgb(17 94 89 / 0)  var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), #115e59 var(--tw-gradient-via-position), var(--tw-gradient-to)}.to-indigo-50\/90{--tw-gradient-to:rgb(238 242 255 / 0.9) var(--tw-gradient-to-position)}.to-indigo-500{--tw-gradient-to:#6366f1 var(--tw-gradient-to-position)}.to-indigo-600{--tw-gradient-to:#4f46e5 var(--tw-gradient-to-position)}.to-indigo-700{--tw-gradient-to:#4338ca var(--tw-gradient-to-position)}.to-indigo-900{--tw-gradient-to:#312e81 var(--tw-gradient-to-position)}.to-teal-300{--tw-gradient-to:#5eead4 var(--tw-gradient-to-position)}.bg-clip-text{-webkit-background-clip:text;background-clip:text}.p-1{padding:0.25rem}.p-1\.5{padding:0.375rem}.p-2\.5{padding:0.625rem}.p-3{padding:0.75rem}.p-3\.5{padding:0.875rem}.p-4{padding:1rem}.p-5{padding:1.25rem}.p-6{padding:1.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-4{padding-left:1rem;padding-right:1rem}.px-5{padding-left:1.25rem;padding-right:1.25rem}.px-6{padding-left:1.5rem;padding-right:1.5rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.py-3{padding-top:0.75rem;padding-bottom:0.75rem}.py-5{padding-top:1.25rem;padding-bottom:1.25rem}.py-6{padding-top:1.5rem;padding-bottom:1.5rem}.pt-1{padding-top:0.25rem}.pt-2{padding-top:0.5rem}.pt-4{padding-top:1rem}.pt-5{padding-top:1.25rem}.text-left{text-align:left}.text-center{text-align:center}.font-latin{font-family:"Plus Jakarta Sans", "Kantumruy Pro", sans-serif}.text-2xl{font-size:1.5rem;line-height:2rem}.text-3xl{font-size:1.875rem;line-height:2.25rem}.text-\[11px\]{font-size:11px}.text-base{font-size:1rem;line-height:1.5rem}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xl{font-size:1.25rem;line-height:1.75rem}.text-xs{font-size:0.75rem;line-height:1rem}.font-bold{font-weight:700}.font-extrabold{font-weight:800}.font-medium{font-weight:500}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.leading-relaxed{line-height:1.625}.leading-snug{line-height:1.375}.leading-tight{line-height:1.25}.tracking-tight{letter-spacing:-0.025em}.tracking-wider{letter-spacing:0.05em}.text-amber-300{--tw-text-opacity:1;color:rgb(252 211 77 / var(--tw-text-opacity, 1))}.text-amber-400{--tw-text-opacity:1;color:rgb(251 191 36 / var(--tw-text-opacity, 1))}.text-amber-600{--tw-text-opacity:1;color:rgb(217 119 6 / var(--tw-text-opacity, 1))}.text-amber-700{--tw-text-opacity:1;color:rgb(180 83 9 / var(--tw-text-opacity, 1))}.text-emerald-300{--tw-text-opacity:1;color:rgb(110 231 183 / var(--tw-text-opacity, 1))}.text-emerald-600{--tw-text-opacity:1;color:rgb(5 150 105 / var(--tw-text-opacity, 1))}.text-emerald-700{--tw-text-opacity:1;color:rgb(4 120 87 / var(--tw-text-opacity, 1))}.text-indigo-600{--tw-text-opacity:1;color:rgb(79 70 229 / var(--tw-text-opacity, 1))}.text-indigo-700{--tw-text-opacity:1;color:rgb(67 56 202 / var(--tw-text-opacity, 1))}.text-orange-300{--tw-text-opacity:1;color:rgb(253 186 116 / var(--tw-text-opacity, 1))}.text-orange-600{--tw-text-opacity:1;color:rgb(234 88 12 / var(--tw-text-opacity, 1))}.text-rose-500{--tw-text-opacity:1;color:rgb(244 63 94 / var(--tw-text-opacity, 1))}.text-rose-600{--tw-text-opacity:1;color:rgb(225 29 72 / var(--tw-text-opacity, 1))}.text-rose-600\/80{color:rgb(225 29 72 / 0.8)}.text-rose-800{--tw-text-opacity:1;color:rgb(159 18 57 / var(--tw-text-opacity, 1))}.text-slate-200{--tw-text-opacity:1;color:rgb(226 232 240 / var(--tw-text-opacity, 1))}.text-slate-400{--tw-text-opacity:1;color:rgb(148 163 184 / var(--tw-text-opacity, 1))}.text-slate-500{--tw-text-opacity:1;color:rgb(100 116 139 / var(--tw-text-opacity, 1))}.text-slate-600{--tw-text-opacity:1;color:rgb(71 85 105 / var(--tw-text-opacity, 1))}.text-slate-700{--tw-text-opacity:1;color:rgb(51 65 85 / var(--tw-text-opacity, 1))}.text-slate-800{--tw-text-opacity:1;color:rgb(30 41 59 / var(--tw-text-opacity, 1))}.text-slate-900{--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.text-teal-100{--tw-text-opacity:1;color:rgb(204 251 241 / var(--tw-text-opacity, 1))}.text-teal-100\/90{color:rgb(204 251 241 / 0.9)}.text-teal-200{--tw-text-opacity:1;color:rgb(153 246 228 / var(--tw-text-opacity, 1))}.text-teal-600{--tw-text-opacity:1;color:rgb(13 148 136 / var(--tw-text-opacity, 1))}.text-teal-700{--tw-text-opacity:1;color:rgb(15 118 110 / var(--tw-text-opacity, 1))}.text-transparent{color:transparent}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.opacity-75{opacity:0.75}.shadow-2xl{--tw-shadow:0 25px 50px -12px rgb(0 0 0 / 0.25);--tw-shadow-colored:0 25px 50px -12px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-lg{--tw-shadow:0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 10px 15px -3px var(--tw-shadow-color), 0 4px 6px -4px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-md{--tw-shadow:0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 4px 6px -1px var(--tw-shadow-color), 0 2px 4px -2px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-sm{--tw-shadow:0 1px 2px 0 rgb(0 0 0 / 0.05);--tw-shadow-colored:0 1px 2px 0 var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-xl{--tw-shadow:0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 20px 25px -5px var(--tw-shadow-color), 0 8px 10px -6px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.shadow-rose-500\/20{--tw-shadow-color:rgb(244 63 94 / 0.2);--tw-shadow:var(--tw-shadow-colored)}.shadow-rose-600\/20{--tw-shadow-color:rgb(225 29 72 / 0.2);--tw-shadow:var(--tw-shadow-colored)}.shadow-slate-200\/50{--tw-shadow-color:rgb(226 232 240 / 0.5);--tw-shadow:var(--tw-shadow-colored)}.shadow-teal-500\/20{--tw-shadow-color:rgb(20 184 166 / 0.2);--tw-shadow:var(--tw-shadow-colored)}.shadow-teal-600\/20{--tw-shadow-color:rgb(13 148 136 / 0.2);--tw-shadow:var(--tw-shadow-colored)}.shadow-teal-900\/15{--tw-shadow-color:rgb(19 78 74 / 0.15);--tw-shadow:var(--tw-shadow-colored)}.blur-2xl{--tw-blur:blur(40px);filter:var(--tw-blur) var(--tw-brightness) var(--tw-contrast) var(--tw-grayscale) var(--tw-hue-rotate) var(--tw-invert) var(--tw-saturate) var(--tw-sepia) var(--tw-drop-shadow)}.backdrop-blur-md{--tw-backdrop-blur:blur(12px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.backdrop-blur-sm{--tw-backdrop-blur:blur(4px);-webkit-backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia);backdrop-filter:var(--tw-backdrop-blur) var(--tw-backdrop-brightness) var(--tw-backdrop-contrast) var(--tw-backdrop-grayscale) var(--tw-backdrop-hue-rotate) var(--tw-backdrop-invert) var(--tw-backdrop-opacity) var(--tw-backdrop-saturate) var(--tw-backdrop-sepia)}.transition-all{transition-property:all;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.transition-colors{transition-property:color, background-color, border-color, fill, stroke, -webkit-text-decoration-color;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, -webkit-text-decoration-color;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.transition-transform{transition-property:transform;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.duration-1000{transition-duration:1000ms}.duration-300{transition-duration:300ms}.duration-700{transition-duration:700ms}.hover\:border-emerald-400:hover{--tw-border-opacity:1;border-color:rgb(52 211 153 / var(--tw-border-opacity, 1))}.hover\:border-indigo-400:hover{--tw-border-opacity:1;border-color:rgb(129 140 248 / var(--tw-border-opacity, 1))}.hover\:border-teal-400:hover{--tw-border-opacity:1;border-color:rgb(45 212 191 / var(--tw-border-opacity, 1))}.hover\:border-teal-500:hover{--tw-border-opacity:1;border-color:rgb(20 184 166 / var(--tw-border-opacity, 1))}.hover\:bg-rose-100\/80:hover{background-color:rgb(255 228 230 / 0.8)}.hover\:bg-rose-500:hover{--tw-bg-opacity:1;background-color:rgb(244 63 94 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-100:hover{--tw-bg-opacity:1;background-color:rgb(241 245 249 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-200:hover{--tw-bg-opacity:1;background-color:rgb(226 232 240 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-300:hover{--tw-bg-opacity:1;background-color:rgb(203 213 225 / var(--tw-bg-opacity, 1))}.hover\:bg-slate-800:hover{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.hover\:bg-teal-500:hover{--tw-bg-opacity:1;background-color:rgb(20 184 166 / var(--tw-bg-opacity, 1))}.hover\:from-teal-500:hover{--tw-gradient-from:#14b8a6 var(--tw-gradient-from-position);--tw-gradient-to:rgb(20 184 166 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.hover\:to-indigo-500:hover{--tw-gradient-to:#6366f1 var(--tw-gradient-to-position)}.hover\:text-slate-900:hover{--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.hover\:underline:hover{-webkit-text-decoration-line:underline;text-decoration-line:underline}.hover\:shadow-lg:hover{--tw-shadow:0 10px 15px -3px rgb(0 0 0 / 0.1), 0 4px 6px -4px rgb(0 0 0 / 0.1);--tw-shadow-colored:0 10px 15px -3px var(--tw-shadow-color), 0 4px 6px -4px var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.hover\:shadow-emerald-500\/10:hover{--tw-shadow-color:rgb(16 185 129 / 0.1);--tw-shadow:var(--tw-shadow-colored)}.hover\:shadow-indigo-500\/10:hover{--tw-shadow-color:rgb(99 102 241 / 0.1);--tw-shadow:var(--tw-shadow-colored)}.hover\:shadow-teal-500\/10:hover{--tw-shadow-color:rgb(20 184 166 / 0.1);--tw-shadow:var(--tw-shadow-colored)}.hover\:shadow-teal-500\/15:hover{--tw-shadow-color:rgb(20 184 166 / 0.15);--tw-shadow:var(--tw-shadow-colored)}.focus\:outline-none:focus{outline:2px solid transparent;outline-offset:2px}.disabled\:opacity-40:disabled{opacity:0.4}.group:hover .group-hover\:scale-105{--tw-scale-x:1.05;--tw-scale-y:1.05;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.group:hover .group-hover\:scale-110{--tw-scale-x:1.1;--tw-scale-y:1.1;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.group:hover .group-hover\:text-emerald-700{--tw-text-opacity:1;color:rgb(4 120 87 / var(--tw-text-opacity, 1))}.group:hover .group-hover\:text-indigo-700{--tw-text-opacity:1;color:rgb(67 56 202 / var(--tw-text-opacity, 1))}.group:hover .group-hover\:text-teal-700{--tw-text-opacity:1;color:rgb(15 118 110 / var(--tw-text-opacity, 1))}.peer:checked ~ .peer-checked\:translate-x-5{--tw-translate-x:1.25rem;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.peer:checked ~ .peer-checked\:bg-indigo-600{--tw-bg-opacity:1;background-color:rgb(79 70 229 / var(--tw-bg-opacity, 1))}.peer:checked ~ .peer-checked\:bg-teal-600{--tw-bg-opacity:1;background-color:rgb(13 148 136 / var(--tw-bg-opacity, 1))}.dark\:block:is(.dark *){display:block}.dark\:hidden:is(.dark *){display:none}.dark\:border-amber-800\/60:is(.dark *){border-color:rgb(146 64 14 / 0.6)}.dark\:border-emerald-800\/50:is(.dark *){border-color:rgb(6 95 70 / 0.5)}.dark\:border-indigo-800\/50:is(.dark *){border-color:rgb(55 48 163 / 0.5)}.dark\:border-indigo-800\/60:is(.dark *){border-color:rgb(55 48 163 / 0.6)}.dark\:border-rose-800\/60:is(.dark *){border-color:rgb(159 18 57 / 0.6)}.dark\:border-rose-900\/60:is(.dark *){border-color:rgb(136 19 55 / 0.6)}.dark\:border-slate-700:is(.dark *){--tw-border-opacity:1;border-color:rgb(51 65 85 / var(--tw-border-opacity, 1))}.dark\:border-slate-800:is(.dark *){--tw-border-opacity:1;border-color:rgb(30 41 59 / var(--tw-border-opacity, 1))}.dark\:border-slate-800\/80:is(.dark *){border-color:rgb(30 41 59 / 0.8)}.dark\:border-teal-500\/30:is(.dark *){border-color:rgb(20 184 166 / 0.3)}.dark\:border-teal-800\/50:is(.dark *){border-color:rgb(17 94 89 / 0.5)}.dark\:border-teal-800\/60:is(.dark *){border-color:rgb(17 94 89 / 0.6)}.dark\:bg-amber-950\/40:is(.dark *){background-color:rgb(69 26 3 / 0.4)}.dark\:bg-amber-950\/60:is(.dark *){background-color:rgb(69 26 3 / 0.6)}.dark\:bg-emerald-900\/50:is(.dark *){background-color:rgb(6 78 59 / 0.5)}.dark\:bg-emerald-900\/60:is(.dark *){background-color:rgb(6 78 59 / 0.6)}.dark\:bg-emerald-950\/30:is(.dark *){background-color:rgb(2 44 34 / 0.3)}.dark\:bg-indigo-900\/50:is(.dark *){background-color:rgb(49 46 129 / 0.5)}.dark\:bg-indigo-950\/30:is(.dark *){background-color:rgb(30 27 75 / 0.3)}.dark\:bg-indigo-950\/40:is(.dark *){background-color:rgb(30 27 75 / 0.4)}.dark\:bg-orange-950\/60:is(.dark *){background-color:rgb(67 20 7 / 0.6)}.dark\:bg-rose-950\/30:is(.dark *){background-color:rgb(76 5 25 / 0.3)}.dark\:bg-rose-950\/40:is(.dark *){background-color:rgb(76 5 25 / 0.4)}.dark\:bg-slate-700:is(.dark *){--tw-bg-opacity:1;background-color:rgb(51 65 85 / var(--tw-bg-opacity, 1))}.dark\:bg-slate-800:is(.dark *){--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.dark\:bg-slate-800\/80:is(.dark *){background-color:rgb(30 41 59 / 0.8)}.dark\:bg-slate-900:is(.dark *){--tw-bg-opacity:1;background-color:rgb(15 23 42 / var(--tw-bg-opacity, 1))}.dark\:bg-slate-950:is(.dark *){--tw-bg-opacity:1;background-color:rgb(2 6 23 / var(--tw-bg-opacity, 1))}.dark\:bg-teal-600:is(.dark *){--tw-bg-opacity:1;background-color:rgb(13 148 136 / var(--tw-bg-opacity, 1))}.dark\:bg-teal-900\/50:is(.dark *){background-color:rgb(19 78 74 / 0.5)}.dark\:bg-teal-950\/30:is(.dark *){background-color:rgb(4 47 46 / 0.3)}.dark\:bg-teal-950\/40:is(.dark *){background-color:rgb(4 47 46 / 0.4)}.dark\:bg-white:is(.dark *){--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.dark\:from-teal-300:is(.dark *){--tw-gradient-from:#5eead4 var(--tw-gradient-from-position);--tw-gradient-to:rgb(94 234 212 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.dark\:from-teal-950\/40:is(.dark *){--tw-gradient-from:rgb(4 47 46 / 0.4) var(--tw-gradient-from-position);--tw-gradient-to:rgb(4 47 46 / 0) var(--tw-gradient-to-position);--tw-gradient-stops:var(--tw-gradient-from), var(--tw-gradient-to)}.dark\:to-indigo-300:is(.dark *){--tw-gradient-to:#a5b4fc var(--tw-gradient-to-position)}.dark\:to-indigo-950\/40:is(.dark *){--tw-gradient-to:rgb(30 27 75 / 0.4) var(--tw-gradient-to-position)}.dark\:fill-slate-300:is(.dark *){fill:#cbd5e1}.dark\:text-amber-300:is(.dark *){--tw-text-opacity:1;color:rgb(252 211 77 / var(--tw-text-opacity, 1))}.dark\:text-amber-400:is(.dark *){--tw-text-opacity:1;color:rgb(251 191 36 / var(--tw-text-opacity, 1))}.dark\:text-emerald-300:is(.dark *){--tw-text-opacity:1;color:rgb(110 231 183 / var(--tw-text-opacity, 1))}.dark\:text-emerald-400:is(.dark *){--tw-text-opacity:1;color:rgb(52 211 153 / var(--tw-text-opacity, 1))}.dark\:text-indigo-300:is(.dark *){--tw-text-opacity:1;color:rgb(165 180 252 / var(--tw-text-opacity, 1))}.dark\:text-indigo-400:is(.dark *){--tw-text-opacity:1;color:rgb(129 140 248 / var(--tw-text-opacity, 1))}.dark\:text-orange-300:is(.dark *){--tw-text-opacity:1;color:rgb(253 186 116 / var(--tw-text-opacity, 1))}.dark\:text-rose-200:is(.dark *){--tw-text-opacity:1;color:rgb(254 205 211 / var(--tw-text-opacity, 1))}.dark\:text-rose-400:is(.dark *){--tw-text-opacity:1;color:rgb(251 113 133 / var(--tw-text-opacity, 1))}.dark\:text-slate-100:is(.dark *){--tw-text-opacity:1;color:rgb(241 245 249 / var(--tw-text-opacity, 1))}.dark\:text-slate-200:is(.dark *){--tw-text-opacity:1;color:rgb(226 232 240 / var(--tw-text-opacity, 1))}.dark\:text-slate-300:is(.dark *){--tw-text-opacity:1;color:rgb(203 213 225 / var(--tw-text-opacity, 1))}.dark\:text-slate-400:is(.dark *){--tw-text-opacity:1;color:rgb(148 163 184 / var(--tw-text-opacity, 1))}.dark\:text-slate-500:is(.dark *){--tw-text-opacity:1;color:rgb(100 116 139 / var(--tw-text-opacity, 1))}.dark\:text-slate-800:is(.dark *){--tw-text-opacity:1;color:rgb(30 41 59 / var(--tw-text-opacity, 1))}.dark\:text-slate-800\/80:is(.dark *){color:rgb(30 41 59 / 0.8)}.dark\:text-slate-900:is(.dark *){--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.dark\:text-teal-300:is(.dark *){--tw-text-opacity:1;color:rgb(94 234 212 / var(--tw-text-opacity, 1))}.dark\:text-teal-400:is(.dark *){--tw-text-opacity:1;color:rgb(45 212 191 / var(--tw-text-opacity, 1))}.dark\:text-white:is(.dark *){--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.dark\:shadow-none:is(.dark *){--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.dark\:hover\:border-emerald-500:hover:is(.dark *){--tw-border-opacity:1;border-color:rgb(16 185 129 / var(--tw-border-opacity, 1))}.dark\:hover\:border-indigo-500:hover:is(.dark *){--tw-border-opacity:1;border-color:rgb(99 102 241 / var(--tw-border-opacity, 1))}.dark\:hover\:border-teal-500:hover:is(.dark *){--tw-border-opacity:1;border-color:rgb(20 184 166 / var(--tw-border-opacity, 1))}.dark\:hover\:bg-rose-950\/60:hover:is(.dark *){background-color:rgb(76 5 25 / 0.6)}.dark\:hover\:bg-slate-700:hover:is(.dark *){--tw-bg-opacity:1;background-color:rgb(51 65 85 / var(--tw-bg-opacity, 1))}.dark\:hover\:bg-slate-800:hover:is(.dark *){--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.dark\:hover\:bg-teal-500:hover:is(.dark *){--tw-bg-opacity:1;background-color:rgb(20 184 166 / var(--tw-bg-opacity, 1))}.dark\:hover\:text-white:hover:is(.dark *){--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.group:hover .dark\:group-hover\:text-emerald-300:is(.dark *){--tw-text-opacity:1;color:rgb(110 231 183 / var(--tw-text-opacity, 1))}.group:hover .dark\:group-hover\:text-indigo-300:is(.dark *){--tw-text-opacity:1;color:rgb(165 180 252 / var(--tw-text-opacity, 1))}.group:hover .dark\:group-hover\:text-teal-300:is(.dark *){--tw-text-opacity:1;color:rgb(94 234 212 / var(--tw-text-opacity, 1))}@media (min-width: 640px){.sm\:inline{display:inline}.sm\:inline-flex{display:inline-flex}.sm\:grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.sm\:grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.sm\:grid-cols-8{grid-template-columns:repeat(8, minmax(0, 1fr))}.sm\:flex-row{flex-direction:row}.sm\:gap-3{gap:0.75rem}.sm\:p-4{padding:1rem}.sm\:p-5{padding:1.25rem}.sm\:p-6{padding:1.5rem}.sm\:p-8{padding:2rem}.sm\:px-6{padding-left:1.5rem;padding-right:1.5rem}.sm\:py-8{padding-top:2rem;padding-bottom:2rem}.sm\:text-2xl{font-size:1.5rem;line-height:2rem}.sm\:text-3xl{font-size:1.875rem;line-height:2.25rem}.sm\:text-lg{font-size:1.125rem;line-height:1.75rem}.sm\:text-sm{font-size:0.875rem;line-height:1.25rem}.sm\:text-xl{font-size:1.25rem;line-height:1.75rem}.sm\:text-xs{font-size:0.75rem;line-height:1rem}}@media (min-width: 768px){.md\:col-span-5{grid-column:span 5 / span 5}.md\:col-span-7{grid-column:span 7 / span 7}.md\:grid-cols-12{grid-template-columns:repeat(12, minmax(0, 1fr))}.md\:grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.md\:flex-row{flex-direction:row}.md\:items-center{align-items:center}}</style></head>
+<body class="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-100 bg-medical-grid transition-colors duration-300 flex flex-col">
+
+  <!-- ==================== TOP NAVIGATION BAR ==================== -->
+  <header class="sticky top-0 z-40 glass-card border-b border-slate-200/80 dark:border-slate-800/80">
+    <div class="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+      <!-- Brand -->
+      <button onclick="navigate('home')" class="flex items-center gap-2.5 text-left group focus:outline-none">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-teal-500 to-indigo-600 flex items-center justify-center text-white shadow-md shadow-teal-500/20 group-hover:scale-105 transition-transform">
+          <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"></path>
+          </svg>
+        </div>
+        <div>
+          <div class="font-latin font-extrabold text-base sm:text-lg tracking-tight bg-gradient-to-r from-teal-700 to-indigo-700 dark:from-teal-300 dark:to-indigo-300 bg-clip-text text-transparent leading-tight">
+            NeuroMaster KH
+          </div>
+          <div class="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 font-medium">
+            ប្រព័ន្ធសិក្សា និងហ្គេមប្រព័ន្ធប្រសាទ
+          </div>
+        </div>
+      </button>
+
+      <!-- Right Controls -->
+      <div class="flex items-center gap-2">
+        <!-- Sound Toggle -->
+        <button id="btn-sound" onclick="toggleSound()" title="បិទ/បើកសំឡេង" class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors">
+          <span id="icon-sound-on">
+            <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"></path></svg>
+          </span>
+          <span id="icon-sound-off" class="hidden">
+            <svg class="w-5 h-5 text-rose-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"></path><path stroke-linecap="round" stroke-linejoin="round" d="M17 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2"></path></svg>
+          </span>
+        </button>
+
+        <!-- Theme Toggle -->
+        <button id="btn-theme" onclick="toggleTheme()" title="ប្តូរពន្លឺ/ងងឹត" class="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors">
+          <svg id="icon-moon" class="w-5 h-5 block dark:hidden" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"></path></svg>
+          <svg id="icon-sun" class="w-5 h-5 hidden dark:block text-amber-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
+        </button>
+
+        <!-- Download for GitHub -->
+        <button onclick="downloadForGitHub()" class="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-900 dark:bg-teal-600 text-white hover:bg-slate-800 dark:hover:bg-teal-500 transition-colors shadow-sm">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
+          <span>ទាញយក index.html</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN CONTENT CONTAINER ==================== -->
+  <main class="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8">
+
+    <!-- ==================== VIEW 1: HOME DASHBOARD ==================== -->
+    <section id="view-home" class="space-y-6 animate-fade-up">
+
+      <!-- Mode Switcher Tabs (Home vs Study Hub) -->
+      <div class="flex p-1.5 bg-slate-200/70 dark:bg-slate-800/80 rounded-2xl max-w-md mx-auto">
+        <button id="tab-quiz-btn" onclick="switchHomeTab('quiz')" class="flex-1 py-2.5 px-4 rounded-xl text-sm font-bold transition-all bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm">
+          🎮 ហ្គេមសំណួរ (៥៣)
+        </button>
+        <button id="tab-study-btn" onclick="switchHomeTab('study')" class="flex-1 py-2.5 px-4 rounded-xl text-sm font-bold transition-all text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white">
+          📚 មគ្គុទ្ទេសក៍ចំណេះដឹង
+        </button>
+      </div>
+
+      <!-- SUB-VIEW A: QUIZ DASHBOARD -->
+      <div id="subview-quiz" class="space-y-6">
+        <!-- Hero Stats Card -->
+        <div class="relative overflow-hidden rounded-3xl bg-gradient-to-br from-teal-700 via-teal-800 to-indigo-900 text-white p-6 sm:p-8 shadow-xl shadow-teal-900/15">
+          <div class="absolute -right-10 -top-10 w-48 h-48 rounded-full bg-white/10 blur-2xl pointer-events-none"></div>
+          <div class="absolute -left-10 -bottom-10 w-48 h-48 rounded-full bg-emerald-400/10 blur-2xl pointer-events-none"></div>
+
+          <div class="relative flex flex-col md:flex-row md:items-center justify-between gap-6">
+            <div class="space-y-2">
+              <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 text-teal-100 text-xs font-semibold backdrop-blur-sm">
+                <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                <span>ប្រព័ន្ធហ្វឹកហាត់វេជ្ជសាស្ត្រ និងគិលានុបដ្ឋាក</span>
+              </div>
+              <h1 class="text-2xl sm:text-3xl font-bold leading-snug">
+                សួស្តីអ្នកសិក្សា! ត្រៀមខ្លួនធ្វើតេស្តប្រព័ន្ធប្រសាទ?
+              </h1>
+              <p class="text-teal-100/90 text-sm max-w-xl leading-relaxed">
+                ឆ្លើយសំណួរទាំង ៥៣ ដើម្បីពង្រឹងចំណេះដឹង។ បើឆ្លើយខុស ប្រព័ន្ធនឹងបង្ហាញចម្លើយត្រឹមត្រូវ ការពន្យល់វេជ្ជសាស្ត្រ និងរក្សាទុកឱ្យអ្នករំលឹកឡើងវិញ!
+              </p>
+            </div>
+
+            <!-- Stats Pills -->
+            <div class="grid grid-cols-3 gap-2.5 sm:gap-3 shrink-0">
+              <div class="bg-white/10 backdrop-blur-md rounded-2xl p-3 text-center border border-white/15">
+                <div class="text-xs text-teal-200 font-medium">កម្រិត</div>
+                <div id="stat-level" class="text-xl sm:text-2xl font-extrabold font-latin mt-0.5">Lv.1</div>
+              </div>
+              <div class="bg-white/10 backdrop-blur-md rounded-2xl p-3 text-center border border-white/15">
+                <div class="text-xs text-teal-200 font-medium">ពិន្ទុ XP</div>
+                <div id="stat-xp" class="text-xl sm:text-2xl font-extrabold font-latin text-amber-300 mt-0.5">0</div>
+              </div>
+              <div class="bg-white/10 backdrop-blur-md rounded-2xl p-3 text-center border border-white/15">
+                <div class="text-xs text-teal-200 font-medium">កំណត់ត្រា 🔥</div>
+                <div id="stat-streak" class="text-xl sm:text-2xl font-extrabold font-latin text-orange-300 mt-0.5">0</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Overall Mastery Progress Bar -->
+          <div class="relative mt-6 pt-5 border-t border-white/15">
+            <div class="flex items-center justify-between text-xs sm:text-sm mb-2">
+              <span class="font-semibold text-teal-100">វឌ្ឍនភាពចេះចាំសរុប (Mastery)</span>
+              <span id="stat-mastery-text" class="font-bold font-latin text-emerald-300">0 / 53 (0%)</span>
+            </div>
+            <div class="w-full h-2.5 bg-slate-950/35 rounded-full overflow-hidden">
+              <div id="stat-mastery-bar" class="h-full bg-gradient-to-r from-emerald-400 to-teal-300 rounded-full transition-all duration-700" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quiz Settings & Smart Wrong Review Row -->
+        <div class="grid grid-cols-1 md:grid-cols-12 gap-4">
+          <!-- Settings Toggles -->
+          <div class="md:col-span-7 glass-card rounded-2xl p-4 sm:p-5 border border-slate-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+            <label class="flex items-center gap-3 cursor-pointer select-none">
+              <div class="relative">
+                <input type="checkbox" id="toggle-shuffle" class="sr-only peer" checked="">
+                <div class="w-11 h-6 bg-slate-300 dark:bg-slate-700 rounded-full peer peer-checked:bg-teal-600 transition-colors"></div>
+                <div class="absolute left-1 top-1 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5"></div>
+              </div>
+              <div>
+                <div class="text-sm font-bold text-slate-800 dark:text-slate-100">ច្របល់លំដាប់សំណួរ</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400">Shuffle Questions</div>
+              </div>
+            </label>
+
+            <label class="flex items-center gap-3 cursor-pointer select-none">
+              <div class="relative">
+                <input type="checkbox" id="toggle-timer" class="sr-only peer">
+                <div class="w-11 h-6 bg-slate-300 dark:bg-slate-700 rounded-full peer peer-checked:bg-indigo-600 transition-colors"></div>
+                <div class="absolute left-1 top-1 w-4 h-4 bg-white rounded-full transition-transform peer-checked:translate-x-5"></div>
+              </div>
+              <div>
+                <div class="text-sm font-bold text-slate-800 dark:text-slate-100">កំណត់ម៉ោងប្រឡង</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400">30 វិនាទី / សំណួរ</div>
+              </div>
+            </label>
+          </div>
+
+          <!-- Smart Review Wrong Answers Button -->
+          <button id="btn-review-wrong" onclick="startQuiz('wrong')" class="md:col-span-5 group relative overflow-hidden rounded-2xl p-4 sm:p-5 border-2 border-rose-200 dark:border-rose-900/60 bg-rose-50/80 dark:bg-rose-950/30 hover:bg-rose-100/80 dark:hover:bg-rose-950/60 transition-all text-left flex items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="w-11 h-11 rounded-xl bg-rose-500 text-white flex items-center justify-center shadow-md shadow-rose-500/20 shrink-0 group-hover:scale-105 transition-transform">
+                <svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"></path></svg>
+              </div>
+              <div>
+                <div class="text-sm font-bold text-rose-800 dark:text-rose-200">រំលឹកសំណួរដែលធ្លាប់ឆ្លើយខុស</div>
+                <div class="text-xs text-rose-600/80 dark:text-rose-400">ហ្វឹកហាត់ឡើងវិញរហូតចេះចាំ</div>
+              </div>
+            </div>
+            <span id="wrong-count-badge" class="px-3 py-1 rounded-full text-sm font-extrabold font-latin bg-rose-500 text-white shadow-sm">0</span>
+          </button>
+        </div>
+
+        <!-- 4 Category Cards -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <!-- Card 1: Stroke -->
+          <button onclick="startQuiz('stroke')" class="group glass-card rounded-3xl p-6 border border-slate-200/80 dark:border-slate-800 hover:border-teal-400 dark:hover:border-teal-500 hover:shadow-lg hover:shadow-teal-500/10 transition-all text-left flex flex-col justify-between gap-4">
+            <div class="flex items-start justify-between gap-3">
+              <div class="w-12 h-12 rounded-2xl bg-teal-100 dark:bg-teal-900/50 text-teal-600 dark:text-teal-300 flex items-center justify-center group-hover:scale-110 transition-transform">
+                <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+              </div>
+              <span id="best-stroke" class="px-3 py-1 rounded-full text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">មិនទាន់លេង</span>
+            </div>
+            <div>
+              <div class="text-xs font-bold uppercase tracking-wider text-teal-600 dark:text-teal-400 mb-1">ផ្នែកទី ១ • ២០ សំណួរ</div>
+              <h3 class="text-lg font-bold text-slate-900 dark:text-white group-hover:text-teal-700 dark:group-hover:text-teal-300 transition-colors">ជំងឺដាច់សរសៃឈាមខួរក្បាល (Stroke)</h3>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">Ischemic, Hemorrhagic, FAST, TIA, CT Non-Contrast និងការថែទាំបន្ទាន់</p>
+            </div>
+          </button>
+
+          <!-- Card 2: Traumatisme Crânien -->
+          <button onclick="startQuiz('tc')" class="group glass-card rounded-3xl p-6 border border-slate-200/80 dark:border-slate-800 hover:border-indigo-400 dark:hover:border-indigo-500 hover:shadow-lg hover:shadow-indigo-500/10 transition-all text-left flex flex-col justify-between gap-4">
+            <div class="flex items-start justify-between gap-3">
+              <div class="w-12 h-12 rounded-2xl bg-indigo-100 dark:bg-indigo-900/50 text-indigo-600 dark:text-indigo-300 flex items-center justify-center group-hover:scale-110 transition-transform">
+                <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path></svg>
+              </div>
+              <span id="best-tc" class="px-3 py-1 rounded-full text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">មិនទាន់លេង</span>
+            </div>
+            <div>
+              <div class="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 mb-1">ផ្នែកទី ២ • ២០ សំណួរ</div>
+              <h3 class="text-lg font-bold text-slate-900 dark:text-white group-hover:text-indigo-700 dark:group-hover:text-indigo-300 transition-colors">ការប៉ះទង្គិចក្បាល (Traumatisme Crânien)</h3>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">GCS, Extradural vs Subdural Hematoma, Basilar Fracture និង Primary Survey</p>
+            </div>
+          </button>
+
+          <!-- Card 3: Brain Tumor -->
+          <button onclick="startQuiz('tumor')" class="group glass-card rounded-3xl p-6 border border-slate-200/80 dark:border-slate-800 hover:border-emerald-400 dark:hover:border-emerald-500 hover:shadow-lg hover:shadow-emerald-500/10 transition-all text-left flex flex-col justify-between gap-4">
+            <div class="flex items-start justify-between gap-3">
+              <div class="w-12 h-12 rounded-2xl bg-emerald-100 dark:bg-emerald-900/50 text-emerald-600 dark:text-emerald-300 flex items-center justify-center group-hover:scale-110 transition-transform">
+                <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z"></path></svg>
+              </div>
+              <span id="best-tumor" class="px-3 py-1 rounded-full text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">មិនទាន់លេង</span>
+            </div>
+            <div>
+              <div class="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 mb-1">ផ្នែកទី ៣ • ១៣ សំណួរ</div>
+              <h3 class="text-lg font-bold text-slate-900 dark:text-white group-hover:text-emerald-700 dark:group-hover:text-emerald-300 transition-colors">ដុំសាច់ខួរក្បាល (Brain Tumor)</h3>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1.5 leading-relaxed">Benign/Secondary Tumor, Brain Edema, Mass Effect, MRI, Biopsy និងការអប់រំសុខភាព</p>
+            </div>
+          </button>
+
+          <!-- Card 4: All Topics Mixed -->
+          <button onclick="startQuiz('all')" class="group relative overflow-hidden rounded-3xl p-6 border-2 border-teal-500/40 dark:border-teal-500/30 bg-gradient-to-br from-teal-50/90 to-indigo-50/90 dark:from-teal-950/40 dark:to-indigo-950/40 hover:border-teal-500 hover:shadow-lg hover:shadow-teal-500/15 transition-all text-left flex flex-col justify-between gap-4">
+            <div class="flex items-start justify-between gap-3">
+              <div class="w-12 h-12 rounded-2xl bg-gradient-to-br from-teal-500 to-indigo-600 text-white flex items-center justify-center shadow-md group-hover:scale-110 transition-transform">
+                <svg class="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"><path stroke-linecap="round" stroke-linejoin="round" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z"></path></svg>
+              </div>
+              <span id="best-all" class="px-3 py-1 rounded-full text-xs font-bold bg-white/80 dark:bg-slate-800 text-teal-700 dark:text-teal-300">មិនទាន់លេង</span>
+            </div>
+            <div>
+              <div class="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 mb-1">ប្រឡងសរុប • ៥៣ សំណួរ</div>
+              <h3 class="text-lg font-bold text-slate-900 dark:text-white">សំណួរសរុបទាំងអស់ (All Topics Mixed)</h3>
+              <p class="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">សាកល្បងសមត្ថភាពពេញលេញទាំង ៣ មេរៀនក្នុងពេលតែមួយ ដើម្បីត្រៀមប្រឡងធំ!</p>
+            </div>
+          </button>
+        </div>
+      </div>
+
+      <!-- SUB-VIEW B: VISUAL CLINICAL STUDY HUB -->
+      <div id="subview-study" class="hidden space-y-6 animate-fade-up">
+        <!-- Study Card 1: Stroke SVG + FAST -->
+        <div class="glass-card rounded-3xl p-5 sm:p-6 border border-slate-200 dark:border-slate-800 space-y-5">
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <h2 class="text-xl font-bold text-teal-700 dark:text-teal-300">១. ជំងឺដាច់សរសៃឈាមខួរក្បាល (Stroke) &amp; FAST</h2>
+            <span class="px-3 py-1 rounded-full text-xs font-bold bg-teal-100 dark:bg-teal-900/50 text-teal-700 dark:text-teal-300">Thrombolytic ≤ 4.5 ម៉ោង</span>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-5 items-center">
+            <!-- Inline SVG: Stroke Comparison -->
+            <div class="bg-slate-50 dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800">
+              <svg viewBox="0 0 420 210" class="w-full h-auto" aria-label="Stroke Types Diagram">
+                <!-- Left: Ischemic -->
+                <rect x="8" y="8" width="194" height="194" rx="14" fill="currentColor" class="text-white dark:text-slate-800/80" stroke="#0d9488" stroke-width="1.5"></rect>
+                <text x="105" y="30" text-anchor="middle" font-size="12" font-weight="700" fill="#0f766e">Ischemic Stroke (~85%)</text>
+                <!-- Brain silhouette left -->
+                <ellipse cx="105" cy="108" rx="56" ry="48" fill="#e2e8f0" stroke="#64748b" stroke-width="2"></ellipse>
+                <path d="M105 60 L105 156" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3"></path>
+                <!-- Ischemic area -->
+                <path d="M106 66 C138 66 156 88 156 108 C156 122 142 134 126 130 L106 108 Z" fill="#93c5fd" opacity="0.75"></path>
+                <!-- Artery with Clot -->
+                <path d="M105 168 L105 128 L128 106" fill="none" stroke="#ef4444" stroke-width="5" stroke-linecap="round"></path>
+                <circle cx="122" cy="112" r="6" fill="#7f1d1d" stroke="#fca5a5" stroke-width="1.5"></circle>
+                <text x="105" y="188" text-anchor="middle" font-size="11" fill="#334155" class="dark:fill-slate-300">កំណកឈាមស្ទះសរសៃឈាម</text>
+
+                <!-- Right: Hemorrhagic -->
+                <rect x="218" y="8" width="194" height="194" rx="14" fill="currentColor" class="text-white dark:text-slate-800/80" stroke="#e11d48" stroke-width="1.5"></rect>
+                <text x="315" y="30" text-anchor="middle" font-size="12" font-weight="700" fill="#be123c">Hemorrhagic Stroke (~15%)</text>
+                <!-- Brain silhouette right -->
+                <ellipse cx="315" cy="108" rx="56" ry="48" fill="#e2e8f0" stroke="#64748b" stroke-width="2"></ellipse>
+                <path d="M315 60 L315 156" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="4 3"></path>
+                <!-- Artery & Bleed -->
+                <path d="M315 168 L315 128 L334 108" fill="none" stroke="#ef4444" stroke-width="5" stroke-linecap="round"></path>
+                <circle cx="336" cy="104" r="16" fill="#f43f5e" opacity="0.45"></circle>
+                <circle cx="336" cy="104" r="9" fill="#be123c"></circle>
+                <text x="315" y="188" text-anchor="middle" font-size="11" fill="#334155" class="dark:fill-slate-300">សរសៃឈាមបែកហូរឈាម</text>
+              </svg>
+            </div>
+
+            <!-- FAST Checklist -->
+            <div class="grid grid-cols-2 gap-3">
+              <div class="p-3.5 rounded-2xl bg-teal-50 dark:bg-teal-950/40 border border-teal-200/70 dark:border-teal-800/60">
+                <div class="text-xl font-extrabold font-latin text-teal-600 dark:text-teal-400">F — Face</div>
+                <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">មុខម្ខាងធ្លាក់ ឬញញឹមមិនស្មើគ្នា</p>
+              </div>
+              <div class="p-3.5 rounded-2xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200/70 dark:border-indigo-800/60">
+                <div class="text-xl font-extrabold font-latin text-indigo-600 dark:text-indigo-400">A — Arm</div>
+                <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">លើកដៃម្ខាងមិនរួច ឬខ្សោយ/ស្ពឹក</p>
+              </div>
+              <div class="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200/70 dark:border-amber-800/60">
+                <div class="text-xl font-extrabold font-latin text-amber-600 dark:text-amber-400">S — Speech</div>
+                <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">និយាយមិនច្បាស់ ឬពិបាកយល់ពាក្យ</p>
+              </div>
+              <div class="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200/70 dark:border-rose-800/60">
+                <div class="text-xl font-extrabold font-latin text-rose-600 dark:text-rose-400">T — Time</div>
+                <p class="text-xs text-slate-600 dark:text-slate-300 mt-1">ហៅសង្គ្រោះបន្ទាន់ និងកត់ម៉ោងចាប់ផ្តើម</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Study Card 2: Hematoma SVG + Interactive GCS Calculator -->
+        <div class="glass-card rounded-3xl p-5 sm:p-6 border border-slate-200 dark:border-slate-800 space-y-5">
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <h2 class="text-xl font-bold text-indigo-700 dark:text-indigo-300">២. ការប៉ះទង្គិចក្បាល (TC) &amp; ម៉ាស៊ីនគណនា GCS</h2>
+            <span class="px-3 py-1 rounded-full text-xs font-bold bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300">GCS 3–15 • ≤8 = Coma Grave</span>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
+            <!-- Inline SVG: Extradural vs Subdural -->
+            <div class="bg-slate-50 dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800">
+              <svg viewBox="0 0 420 215" class="w-full h-auto" aria-label="Hematoma Comparison Diagram">
+                <!-- Extradural -->
+                <rect x="8" y="8" width="194" height="199" rx="14" fill="currentColor" class="text-white dark:text-slate-800/80" stroke="#4f46e5" stroke-width="1.5"></rect>
+                <text x="105" y="29" text-anchor="middle" font-size="11.5" font-weight="700" fill="#4338ca">Extradural (Biconvex)</text>
+                <!-- Skull -->
+                <ellipse cx="105" cy="110" rx="58" ry="52" fill="#f1f5f9" stroke="#475569" stroke-width="4"></ellipse>
+                <!-- Brain -->
+                <ellipse cx="108" cy="110" rx="48" ry="44" fill="#fde68a" opacity="0.55" stroke="#94a3b8" stroke-width="1.5"></ellipse>
+                <!-- Biconvex Hematoma -->
+                <path d="M56 80 Q76 110 56 140 Q46 110 56 80 Z" fill="#dc2626" stroke="#7f1d1d" stroke-width="1.5"></path>
+                <text x="105" y="182" text-anchor="middle" font-size="10.5" fill="#334155" class="dark:fill-slate-300">រាងប៉ោងសងខាង (ដូចកែវលែន)</text>
+                <text x="105" y="197" text-anchor="middle" font-size="9.5" fill="#64748b">ចន្លោះលលាដ៍ និង Dure-mère</text>
+
+                <!-- Subdural -->
+                <rect x="218" y="8" width="194" height="199" rx="14" fill="currentColor" class="text-white dark:text-slate-800/80" stroke="#0d9488" stroke-width="1.5"></rect>
+                <text x="315" y="29" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f766e">Subdural (Crescent)</text>
+                <!-- Skull -->
+                <ellipse cx="315" cy="110" rx="58" ry="52" fill="#f1f5f9" stroke="#475569" stroke-width="4"></ellipse>
+                <!-- Brain -->
+                <ellipse cx="310" cy="110" rx="48" ry="44" fill="#fde68a" opacity="0.55" stroke="#94a3b8" stroke-width="1.5"></ellipse>
+                <!-- Crescent Hematoma -->
+                <path d="M342 66 C370 84 370 136 342 154 C356 130 356 90 342 66 Z" fill="#b91c1c" stroke="#7f1d1d" stroke-width="1.5"></path>
+                <text x="315" y="182" text-anchor="middle" font-size="10.5" fill="#334155" class="dark:fill-slate-300">រាងអឌ្ឍចន្ទ (Bridging Veins)</text>
+                <text x="315" y="197" text-anchor="middle" font-size="9.5" fill="#64748b">Acute &lt; ៣ ថ្ងៃ</text>
+              </svg>
+            </div>
+
+            <!-- Interactive GCS Mini-Calculator -->
+            <div class="bg-slate-50 dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div class="flex items-center justify-between">
+                <span class="text-sm font-bold text-slate-800 dark:text-white">សាកល្បងគណនា Glasgow Coma Scale</span>
+                <span id="gcs-badge" class="px-3 py-1 rounded-full text-xs font-extrabold bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300">GCS = 15 (ស្រាល/ធម្មតា)</span>
+              </div>
+
+              <div class="space-y-2 text-xs">
+                <div>
+                  <label class="block font-semibold text-slate-600 dark:text-slate-400 mb-1">👁️ ការបើកភ្នែក (Eye: 1–4)</label>
+                  <select id="gcs-e" onchange="updateGCS()" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-800 dark:text-slate-100">
+                    <option value="4" selected="">4 — បើកភ្នែកដោយឯកឯង (Spontaneous)</option>
+                    <option value="3">3 — បើកពេលហៅ (To Speech)</option>
+                    <option value="2">2 — បើកពេលឈឺ (To Pain)</option>
+                    <option value="1">1 — មិនបើកសោះ (None)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-semibold text-slate-600 dark:text-slate-400 mb-1">🗣️ ការឆ្លើយតបពាក្យសម្តី (Verbal: 1–5)</label>
+                  <select id="gcs-v" onchange="updateGCS()" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-800 dark:text-slate-100">
+                    <option value="5" selected="">5 — ដឹងខ្លួនច្បាស់លាស់ (Oriented)</option>
+                    <option value="4">4 — វង្វេង (Confused)</option>
+                    <option value="3">3 — ពាក្យមិនសមហេតុផល (Inappropriate)</option>
+                    <option value="2">2 — សំឡេងមិនច្បាស់ (Incomprehensible)</option>
+                    <option value="1">1 — គ្មានសំឡេង (None)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-semibold text-slate-600 dark:text-slate-400 mb-1">💪 ចលនា (Motor: 1–6)</label>
+                  <select id="gcs-m" onchange="updateGCS()" class="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-800 dark:text-slate-100">
+                    <option value="6" selected="">6 — ធ្វើតាមបញ្ជា (Obeys commands)</option>
+                    <option value="5">5 — ចង្អុលកន្លែងឈឺ (Localizes pain)</option>
+                    <option value="4">4 — ដកដៃចេញពីការឈឺ (Withdrawal)</option>
+                    <option value="3">3 — កោងដៃខុសប្រក្រតី (Decorticate)</option>
+                    <option value="2">2 — សន្ធឹងដៃខុសប្រក្រតី (Decerebrate)</option>
+                    <option value="1">1 — គ្មានចលនា (None)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Study Card 3: Brain Tumor SVG + Nursing Priorities -->
+        <div class="glass-card rounded-3xl p-5 sm:p-6 border border-slate-200 dark:border-slate-800 space-y-5">
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <h2 class="text-xl font-bold text-emerald-700 dark:text-emerald-300">៣. ដុំសាច់ខួរក្បាល (Brain Tumor) &amp; អាទិភាពគិលានុបដ្ឋាក</h2>
+            <span class="px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300">MRI លម្អិតជាង CT</span>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-5 items-center">
+            <!-- Inline SVG: Brain Tumor, Edema & Mass Effect -->
+            <div class="bg-slate-50 dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800">
+              <svg viewBox="0 0 420 200" class="w-full h-auto" aria-label="Brain Tumor Diagram">
+                <ellipse cx="165" cy="100" rx="82" ry="72" fill="#e2e8f0" stroke="#475569" stroke-width="2.5"></ellipse>
+                <!-- Shifted Midline (Mass Effect) -->
+                <path d="M165 28 Q148 100 165 172" fill="none" stroke="#64748b" stroke-width="2" stroke-dasharray="5 4"></path>
+                <!-- Edema halo -->
+                <circle cx="202" cy="86" r="34" fill="#38bdf8" opacity="0.35"></circle>
+                <!-- Tumor mass -->
+                <circle cx="202" cy="86" r="19" fill="#f97316" stroke="#c2410c" stroke-width="2"></circle>
+                <!-- Labels -->
+                <line x1="216" y1="74" x2="275" y2="50" stroke="#c2410c" stroke-width="1.5"></line>
+                <text x="280" y="54" font-size="11.5" font-weight="700" fill="#c2410c">Brain Tumor (ដុំសាច់)</text>
+
+                <line x1="230" y1="98" x2="275" y2="102" stroke="#0284c7" stroke-width="1.5"></line>
+                <text x="280" y="106" font-size="11.5" font-weight="700" fill="#0284c7">Brain Edema (ការហើម)</text>
+
+                <line x1="156" y1="125" x2="275" y2="152" stroke="#475569" stroke-width="1.5"></line>
+                <text x="280" y="156" font-size="11.5" font-weight="700" fill="#475569" class="dark:fill-slate-300">Mass Effect (ការរុញសង្កត់)</text>
+              </svg>
+            </div>
+
+            <!-- Nursing Priorities -->
+            <ul class="space-y-2.5 text-sm text-slate-700 dark:text-slate-300">
+              <li class="flex items-start gap-2.5 p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/60 dark:border-emerald-800/50">
+                <span class="text-emerald-600 font-bold">✓</span>
+                <span>តាមដាន <strong>GCS</strong> ជាប្រចាំ — បើថយចុះ (ឧ. ១៥ → ១២) ត្រូវវាយតម្លៃឡើងវិញ និងរាយការណ៍បន្ទាន់!</span>
+              </li>
+              <li class="flex items-start gap-2.5 p-3 rounded-xl bg-teal-50/70 dark:bg-teal-950/30 border border-teal-200/60 dark:border-teal-800/50">
+                <span class="text-teal-600 font-bold">✓</span>
+                <span><strong>Biopsy</strong> ប្រើដើម្បីកំណត់ប្រភេទ និងលក្ខណៈដុំសាច់ ចំណែក <strong>Radiation Therapy</strong> បំផ្លាញកោសិកាដុំសាច់។</span>
+              </li>
+              <li class="flex items-start gap-2.5 p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/60 dark:border-indigo-800/50">
+                <span class="text-indigo-600 font-bold">✓</span>
+                <span>អប់រំអ្នកជំងឺមុនចេញពីពេទ្យ៖ លេបថ្នាំតាមវេជ្ជបញ្ជា មកតាមណាត់ និងរាយការណ៍រោគសញ្ញាប្រព័ន្ធប្រសាទថ្មី។</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: QUIZ GAMEPLAY SCREEN ==================== -->
+    <section id="view-quiz" class="hidden max-w-3xl mx-auto space-y-5 animate-fade-up">
+      <!-- Quiz Top Control Bar -->
+      <div class="glass-card rounded-2xl p-3.5 sm:p-4 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 flex-wrap">
+        <button onclick="exitQuiz()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs sm:text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2"><path stroke-linecap="round" stroke-linejoin="round" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
+          <span>ទំព័រដើម</span>
+        </button>
+
+        <div class="flex items-center gap-2 sm:gap-3">
+          <span id="quiz-streak-pill" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-extrabold font-latin bg-orange-100 dark:bg-orange-950/60 text-orange-600 dark:text-orange-300">
+            🔥 0
+          </span>
+          <span id="quiz-xp-pill" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-extrabold font-latin bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300">
+            ⭐ +0 XP
+          </span>
+          <button onclick="openQuestionMap()" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors">
+            <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+            <span>បញ្ជីសំណួរ</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Progress & Optional Timer -->
+      <div class="space-y-2">
+        <div class="flex items-center justify-between text-xs sm:text-sm font-bold">
+          <span id="quiz-progress-label" class="text-slate-600 dark:text-slate-300">សំណួរទី 1 / 20</span>
+          <span id="quiz-timer-label" class="hidden font-latin text-indigo-600 dark:text-indigo-400">⏱️ 30s</span>
+        </div>
+        <div class="w-full h-2.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+          <div id="quiz-progress-bar" class="h-full bg-gradient-to-r from-teal-500 to-indigo-500 rounded-full transition-all duration-300" style="width: 5%"></div>
+        </div>
+        <!-- Timer Bar -->
+        <div id="quiz-timer-track" class="hidden w-full h-1.5 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
+          <div id="quiz-timer-bar" class="h-full bg-indigo-500 transition-all duration-1000 linear" style="width: 100%"></div>
+        </div>
+      </div>
+
+      <!-- Question Card -->
+      <div id="question-card" class="glass-card rounded-3xl p-5 sm:p-8 border border-slate-200 dark:border-slate-800 shadow-lg shadow-slate-200/50 dark:shadow-none space-y-6">
+        <div class="flex items-center justify-between gap-2">
+          <span id="q-topic-badge" class="px-3 py-1 rounded-full text-xs font-bold bg-teal-100 dark:bg-teal-900/50 text-teal-700 dark:text-teal-300">Stroke</span>
+          <span class="text-xs text-slate-400 dark:text-slate-500 hidden sm:inline">គន្លឹះ៖ ចុចលេខ 1–4 ដើម្បីជ្រើស • Enter ដើម្បីបន្ត</span>
+        </div>
+
+        <h2 id="q-text" class="text-lg sm:text-xl font-bold text-slate-900 dark:text-white leading-relaxed">
+          <!-- Question text injected here -->
+        </h2>
+
+        <!-- 4 Option Buttons -->
+        <div id="q-options" class="space-y-3">
+          <!-- Options injected here -->
+        </div>
+
+        <!-- Instant Feedback & Clinical Explanation Box -->
+        <div id="feedback-box" class="hidden rounded-2xl p-4 sm:p-5 border animate-pop space-y-2">
+          <div id="feedback-title" class="font-bold text-base flex items-center gap-2"></div>
+          <div class="text-xs font-bold uppercase tracking-wider opacity-75 pt-1">💡 ចំណេះដឹងបន្ថែម (Clinical Explanation)</div>
+          <p id="feedback-explanation" class="text-sm leading-relaxed"></p>
+        </div>
+
+        <!-- Action Footer -->
+        <div class="flex items-center justify-between pt-2 gap-3">
+          <button id="btn-prev" onclick="prevQuestion()" class="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors disabled:opacity-40">
+            ← មុន
+          </button>
+
+          <div class="flex items-center gap-2.5">
+            <button id="btn-finish-early" onclick="finishQuiz()" class="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
+              បញ្ចប់
+            </button>
+            <button id="btn-next" onclick="nextQuestion()" class="px-6 py-2.5 rounded-xl text-sm font-bold text-white bg-gradient-to-r from-teal-600 to-indigo-600 hover:from-teal-500 hover:to-indigo-500 shadow-md shadow-teal-600/20 transition-all">
+              សំណួរបន្ទាប់ →
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: RESULTS & ANALYTICS SCREEN ==================== -->
+    <section id="view-results" class="hidden max-w-3xl mx-auto space-y-6 animate-fade-up">
+      <!-- Score Summary Card -->
+      <div class="glass-card rounded-3xl p-6 sm:p-8 border border-slate-200 dark:border-slate-800 shadow-xl text-center space-y-6">
+        <div id="result-rank-badge" class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-sm font-bold bg-teal-100 dark:bg-teal-900/50 text-teal-700 dark:text-teal-300">
+          🏆 អ្នកជំនាញប្រព័ន្ធប្រសាទ
+        </div>
+
+        <!-- Circular Accuracy Ring -->
+        <div class="relative w-36 h-36 mx-auto flex items-center justify-center">
+          <svg class="w-full h-full -rotate-90" viewBox="0 0 120 120">
+            <circle cx="60" cy="60" r="54" fill="none" stroke="currentColor" stroke-width="10" class="text-slate-200 dark:text-slate-800"></circle>
+            <circle id="result-ring-circle" cx="60" cy="60" r="54" fill="none" stroke="#14b8a6" stroke-width="10" stroke-linecap="round" stroke-dasharray="339.292" stroke-dashoffset="339.292"></circle>
+          </svg>
+          <div class="absolute inset-0 flex flex-col items-center justify-center">
+            <span id="result-percent" class="text-3xl font-extrabold font-latin text-slate-900 dark:text-white">0%</span>
+            <span class="text-xs text-slate-500 dark:text-slate-400 font-medium">ភាពត្រឹមត្រូវ</span>
+          </div>
+        </div>
+
+        <!-- Stats Row -->
+        <div class="grid grid-cols-3 gap-3 max-w-md mx-auto">
+          <div class="p-3 rounded-2xl bg-slate-100 dark:bg-slate-800/80">
+            <div class="text-xs text-slate-500 dark:text-slate-400">ពិន្ទុ</div>
+            <div id="result-score" class="text-xl font-extrabold font-latin text-teal-600 dark:text-teal-400 mt-0.5">0/0</div>
+          </div>
+          <div class="p-3 rounded-2xl bg-slate-100 dark:bg-slate-800/80">
+            <div class="text-xs text-slate-500 dark:text-slate-400">ទទួលបាន XP</div>
+            <div id="result-xp" class="text-xl font-extrabold font-latin text-amber-600 dark:text-amber-400 mt-0.5">+0</div>
+          </div>
+          <div class="p-3 rounded-2xl bg-slate-100 dark:bg-slate-800/80">
+            <div class="text-xs text-slate-500 dark:text-slate-400">ឆ្លើយខុស</div>
+            <div id="result-wrong-count" class="text-xl font-extrabold font-latin text-rose-600 dark:text-rose-400 mt-0.5">0</div>
+          </div>
+        </div>
+
+        <!-- Topic Breakdown (Shown when All Topics played) -->
+        <div id="result-breakdown" class="hidden pt-4 border-t border-slate-200 dark:border-slate-800 text-left space-y-2.5">
+          <div class="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">លទ្ធផលតាមមេរៀន</div>
+          <div id="result-breakdown-list" class="grid grid-cols-1 sm:grid-cols-3 gap-2.5"></div>
+        </div>
+
+        <!-- Action Buttons -->
+        <div class="flex flex-wrap items-center justify-center gap-3 pt-2">
+          <button id="btn-retry-missed" onclick="retryMissedOnly()" class="hidden px-5 py-2.5 rounded-xl text-sm font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-md shadow-rose-600/20 transition-all">
+            🔄 ធ្វើសំណួរខុសឡើងវិញ
+          </button>
+          <button onclick="replayCurrentMode()" class="px-5 py-2.5 rounded-xl text-sm font-bold bg-teal-600 hover:bg-teal-500 text-white shadow-md shadow-teal-600/20 transition-all">
+            🎮 លេងម្តងទៀត
+          </button>
+          <button onclick="navigate('home')" class="px-5 py-2.5 rounded-xl text-sm font-bold bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 transition-all">
+            🏠 ត្រឡប់ទៅទំព័រដើម
+          </button>
+        </div>
+      </div>
+
+      <!-- Full Review List -->
+      <div class="glass-card rounded-3xl p-5 sm:p-6 border border-slate-200 dark:border-slate-800 space-y-4">
+        <div class="flex items-center justify-between flex-wrap gap-3">
+          <h3 class="text-lg font-bold text-slate-900 dark:text-white">ពិនិត្យចម្លើយ និងការពន្យល់ឡើងវិញ</h3>
+          <div class="flex bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-xs font-bold">
+            <button id="filter-all" onclick="renderReviewList('all')" class="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-700 text-teal-700 dark:text-teal-300 shadow-sm">ទាំងអស់</button>
+            <button id="filter-wrong" onclick="renderReviewList('wrong')" class="px-3 py-1.5 rounded-lg text-slate-500 dark:text-slate-400">ខុសប៉ុណ្ណោះ</button>
+          </div>
+        </div>
+        <div id="review-list" class="space-y-3"></div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ==================== FOOTER ==================== -->
+  <footer class="border-t border-slate-200/80 dark:border-slate-800/80 py-5 mt-8">
+    <div class="max-w-5xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+      <div>© 2026 NeuroMaster KH — បង្កើតឡើងសម្រាប់ការសិក្សាជំងឺប្រព័ន្ធប្រសាទ (៥៣ សំណួរ)</div>
+      <div class="flex items-center gap-3">
+        <button onclick="downloadForGitHub()" class="inline-flex items-center gap-1.5 font-semibold text-teal-700 dark:text-teal-400 hover:underline">
+          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
+          <span>ទាញយកកូដ index.html សម្រាប់ GitHub</span>
+        </button>
+      </div>
+    </div>
+  </footer>
+
+  <!-- ==================== QUESTION MAP MODAL ==================== -->
+  <div id="modal-map" class="hidden fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-4" onclick="closeQuestionMap(event)">
+    <div class="bg-white dark:bg-slate-900 rounded-3xl max-w-lg w-full p-6 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-4 animate-pop" onclick="event.stopPropagation()">
+      <div class="flex items-center justify-between">
+        <h3 class="text-lg font-bold text-slate-900 dark:text-white">បញ្ជីសំណួរ (Question Map)</h3>
+        <button onclick="closeQuestionMap()" class="p-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500">✕</button>
+      </div>
+      <div class="flex items-center gap-4 text-xs text-slate-500 dark:text-slate-400">
+        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-emerald-500"></span> ត្រូវ</span>
+        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-rose-500"></span> ខុស</span>
+        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-slate-300 dark:bg-slate-700"></span> មិនទាន់ឆ្លើយ</span>
+      </div>
+      <div id="map-grid" class="grid grid-cols-6 sm:grid-cols-8 gap-2 max-h-72 overflow-y-auto py-1"></div>
+    </div>
+  </div>
+
+  <!-- ==================== TOAST NOTIFICATION ==================== -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 px-4 py-3 rounded-2xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-sm font-bold shadow-xl animate-pop hidden">🎉 អស្ចារ្យ! អ្នកមិនមានសំណួរធ្លាប់ឆ្លើយខុសទេ។</div>
+
+  <!-- ==================== APPLICATION SCRIPT ==================== -->
+  <script>
+    // =========================================================================
+    // 1. COMPLETE QUESTION BANK (ALL 53 QUESTIONS WITH KHMER EXPLANATIONS)
+    // =========================================================================
+    const QUESTIONS = [
+      // --- TOPIC 1: STROKE (20 Questions) ---
+      {
+        id: 1, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើជំងឺគ្រោះថ្នាក់ដាច់សរសៃឈាមខួរក្បាល (Stroke) មាននិយមន័យដូចម្តេច?',
+        options: [
+          'ការរលាកនៃស្រោមខួរក្បាល',
+          'ការខ្វះការផ្គត់ផ្គង់ឈាមទៅខួរក្បាល ឬការហូរឈាមក្នុងខួរក្បាល ដែលបណ្តាលឱ្យកោសិកាខួរក្បាលខូច',
+          'ការឆ្លងមេរោគក្នុងខួរក្បាល',
+          'ការលូតលាស់មិនប្រក្រតីនៃកោសិកាខួរក្បាល'
+        ],
+        correct: 1,
+        explanation: 'Stroke កើតឡើងនៅពេលលំហូរឈាមទៅកាន់ផ្នែកណាមួយនៃខួរក្បាលត្រូវបានរំខាន (ស្ទះ) ឬសរសៃឈាមបែកហូរឈាម ធ្វើឱ្យកោសិកាខួរក្បាលខ្វះអុកស៊ីសែន និងខូចខាតយ៉ាងឆាប់រហ័ស។'
+      },
+      {
+        id: 2, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើ Stroke មានប៉ុន្មានប្រភេទសំខាន់ៗ?',
+        options: ['១ ប្រភេទ', '៣ ប្រភេទ', '២ ប្រភេទ', '៤ ប្រភេទ'],
+        correct: 2,
+        explanation: 'Stroke មាន ២ ប្រភេទសំខាន់ៗគឺ Ischemic Stroke (ស្ទះសរសៃឈាម ប្រមាណ ៨៥%) និង Hemorrhagic Stroke (បែកសរសៃឈាម ប្រមាណ ១៥%)។'
+      },
+      {
+        id: 3, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើ Ischemic Stroke កើតឡើងដោយសារអ្វី?',
+        options: [
+          'ការស្ទះសរសៃឈាមដែលផ្គត់ផ្គង់ឈាមទៅខួរក្បាល',
+          'ការបែកសរសៃឈាមខួរក្បាល',
+          'ការរលាកស្រោមខួរក្បាល',
+          'ការកើនឡើងនៃទឹកខួរក្បាល'
+        ],
+        correct: 0,
+        explanation: 'Ischemic Stroke បណ្តាលមកពីកំណកឈាម ឬខ្លាញ់កកស្ទះក្នុងសរសៃឈាមខួរក្បាល ធ្វើឱ្យឈាមមិនអាចហូរទៅចិញ្ចឹមជាលិកាខួរក្បាលបាន។'
+      },
+      {
+        id: 4, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើ Hemorrhagic Stroke កើតឡើងនៅពេលណា?',
+        options: [
+          'សរសៃឈាមខួរក្បាលត្រូវបានស្ទះដោយកំណកឈាម',
+          'កម្រិតជាតិស្ករក្នុងឈាមថយចុះ',
+          'សរសៃឈាមបេះដូងរួមតូច',
+          'សរសៃឈាមក្នុង ឬជុំវិញខួរក្បាលបែក និងហូរឈាម'
+        ],
+        correct: 3,
+        explanation: 'Hemorrhagic Stroke កើតឡើងពេលសរសៃឈាមខួរក្បាលបែកធ្លាយ ហើយឈាមហូរចូលក្នុងជាលិកាខួរក្បាល ឬចន្លោះស្រោមខួរ បង្កើនសម្ពាធក្នុងលលាដ៍ក្បាល។'
+      },
+      {
+        id: 5, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើកត្តាណាមួយជាកត្តាប្រឈមសំខាន់នៃ Stroke?',
+        options: [
+          'ការហាត់ប្រាណទៀងទាត់',
+          'សម្ពាធឈាមខ្ពស់ (Hypertension)',
+          'ការទទួលទានបន្លែជាប្រចាំ',
+          'ការគេងគ្រប់គ្រាន់'
+        ],
+        correct: 1,
+        explanation: 'សម្ពាធឈាមខ្ពស់ (Hypertension) គឺជាកត្តាប្រឈមចម្បងបំផុតដែលធ្វើឱ្យជញ្ជាំងសរសៃឈាមខូចខាត និងងាយស្ទះ ឬបែក។'
+      },
+      {
+        id: 6, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើអក្សរ F ក្នុង FAST សំដៅលើអ្វី?',
+        options: [
+          'Face: មុខម្ខាងធ្លាក់ ឬញញឹមមិនស្មើ',
+          'Foot: ឈឺជើង',
+          'Fever: ក្តៅខ្លួន',
+          'Fatigue: អស់កម្លាំង'
+        ],
+        correct: 0,
+        explanation: 'FAST តំណាងឱ្យ F=Face (មុខវៀច/ធ្លាក់ម្ខាង), A=Arm (ដៃខ្សោយម្ខាង), S=Speech (និយាយមិនច្បាស់), T=Time (ពេលវេលាបន្ទាន់)។'
+      },
+      {
+        id: 7, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើអក្សរ T ក្នុង FAST បង្ហាញពីសកម្មភាពអ្វី?',
+        options: [
+          'វាស់សីតុណ្ហភាពអ្នកជំងឺ',
+          'រង់ចាំឱ្យរោគសញ្ញាបាត់',
+          'ស្វែងរកជំនួយបន្ទាន់ និងកត់ត្រាពេលដែលអ្នកជំងឺចាប់ផ្តើមមានសញ្ញា',
+          'ឱ្យអ្នកជំងឺសម្រាកនៅផ្ទះ'
+        ],
+        correct: 2,
+        explanation: 'T (Time) សង្កត់ធ្ងន់ថា "ពេលវេលាគឺជាខួរក្បាល" — ត្រូវហៅសង្គ្រោះបន្ទាន់ភ្លាម និងកត់ត្រាម៉ោងចាប់ផ្តើមរោគសញ្ញា (Last Known Well) ដើម្បីសម្រេចការព្យាបាល។'
+      },
+      {
+        id: 8, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើរោគសញ្ញាណាមួយពាក់ព័ន្ធនឹង Cerebellar Stroke តាមមេរៀន?',
+        options: [
+          'ការបាត់បង់ក្លិន',
+          'ការឈឺទ្រូង',
+          'ការហើមជើង',
+          'បាត់លំនឹងនិងក្អួត'
+        ],
+        correct: 3,
+        explanation: 'ខួរក្បាលតូច (Cerebellum) គ្រប់គ្រងលំនឹង និងការសម្របសម្រួលចលនា ដូច្នេះ Cerebellar Stroke តែងបង្កឱ្យវិលមុខ បាត់លំនឹង (Ataxia) និងក្អួត។'
+      },
+      {
+        id: 9, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើ Thrombotic Stroke មានលក្ខណៈដូចម្តេច?',
+        options: [
+          'ការហូរឈាមក្នុងស្រោមខួរក្បាល',
+          'កំណកឈាមកើតឡើងនៅក្នុងសរសៃឈាមដែលផ្គត់ផ្គង់ខួរក្បាល ហើយបង្កការស្ទះ',
+          'កំណកឈាមធ្វើដំណើរពីបេះដូងទៅខួរក្បាល',
+          'ការបែកសរសៃឈាមក្នុងខួរក្បាល'
+        ],
+        correct: 1,
+        explanation: 'Thrombotic Stroke កើតពីកំណកឈាម (Thrombus) ដែលបង្កើតឡើងនៅនឹងកន្លែងក្នុងសរសៃឈាមខួរក្បាលផ្ទាល់ ជាញឹកញាប់ដោយសារជំងឺរឹងសរសៃឈាម (Atherosclerosis)។'
+      },
+      {
+        id: 10, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើ Embolic Stroke កើតឡើងដោយសារអ្វី?',
+        options: [
+          'កំណកឈាមពីតំបន់ផ្សេងធ្វើដំណើរមកស្ទះសរសៃឈាមខួរក្បាល',
+          'ការបែកសរសៃឈាមខួរក្បាល',
+          'ការកើនឡើងនៃទឹកខួរក្បាល',
+          'ការរលាកស្រោមខួរក្បាល'
+        ],
+        correct: 0,
+        explanation: 'Embolic Stroke កើតនៅពេលកំណកឈាម (Embolus) របូតពីកន្លែងផ្សេង (ដូចជាបេះដូងក្នុងករណី Atrial Fibrillation) ហើយហូរតាមចរន្តឈាមមកស្ទះសរសៃឈាមខួរក្បាល។'
+      },
+      {
+        id: 11, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើគោលបំណងសំខាន់នៃ CT Brain Non-Contrast ក្នុងការវាយតម្លៃ Stroke បន្ទាន់គឺអ្វី?',
+        options: [
+          'វាស់សម្ពាធឈាម',
+          'វាស់កម្រិតជាតិស្ករក្នុងឈាម',
+          'រកឱ្យឃើញ ឬបដិសេធការហូរឈាមក្នុងខួរក្បាល',
+          'វាស់ចង្វាក់បេះដូង'
+        ],
+        correct: 2,
+        explanation: 'CT Brain Non-Contrast អាចធ្វើបានលឿន និងចាំបាច់បំផុតដើម្បីបែងចែករវាងការហូរឈាម (Hemorrhagic) និងការស្ទះ (Ischemic) មុនពេលផ្តល់ថ្នាំរំលាយកំណកឈាម។'
+      },
+      {
+        id: 12, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើ Electrocardiogram (ECG/EKG) មានសារៈសំខាន់អ្វីក្នុងការវាយតម្លៃអ្នកជំងឺ Stroke?',
+        options: [
+          'វាស់សម្ពាធក្នុងលលាដ៍ក្បាល',
+          'វាយតម្លៃសមត្ថភាពលេបអាហារ',
+          'វាស់កម្លាំងសាច់ដុំ',
+          'វាយតម្លៃចង្វាក់បេះដូង ដូចជា Atrial Fibrillation'
+        ],
+        correct: 3,
+        explanation: 'ECG ជួយរកឃើញភាពមិនប្រក្រតីនៃចង្វាក់បេះដូង ជាពិសេស Atrial Fibrillation ដែលជាមូលហេតុចម្បងនៃ Embolic Stroke។'
+      },
+      {
+        id: 13, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើគោលបំណងសំខាន់នៃការព្យាបាល Ischemic Stroke គឺអ្វី?',
+        options: [
+          'ស្តារលំហូរឈាមទៅកាន់ខួរក្បាលឡើងវិញ',
+          'បង្កើនការហូរឈាមក្នុងខួរក្បាល',
+          'បង្កើនសម្ពាធក្នុងលលាដ៍ក្បាល',
+          'បញ្ឈប់ការតាមដានប្រព័ន្ធប្រសាទ'
+        ],
+        correct: 0,
+        explanation: 'គោលដៅចម្បងនៃការព្យាបាល Ischemic Stroke គឺការបើកសរសៃឈាម និងស្តារលំហូរឈាម (Reperfusion) ឱ្យបានលឿនបំផុត ដើម្បីសង្គ្រោះជាលិកាខួរក្បាល។'
+      },
+      {
+        id: 14, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តាមមេរៀន តើការព្យាបាលដោយ Thrombolytic Therapy សម្រាប់អ្នកជំងឺដែលសមស្រប អាចចាប់ផ្តើមក្នុងរយៈពេលប៉ុន្មានបន្ទាប់ពីចាប់ផ្តើមរោគសញ្ញា?',
+        options: ['១២ ម៉ោង', 'មិនលើសពី ៤.៥ ម៉ោង', '២៤ ម៉ោង', '៤៨ ម៉ោង'],
+        correct: 1,
+        explanation: 'ការផ្តល់ថ្នាំរំលាយកំណកឈាម (IV Thrombolytic / alteplase) មានប្រសិទ្ធភាព និងសុវត្ថិភាពក្នុងរយៈពេលមាសមិនលើសពី ៤.៥ ម៉ោង ចាប់ពីពេលចាប់ផ្តើមរោគសញ្ញា។'
+      },
+      {
+        id: 15, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើ Transient Ischemic Attack (TIA) មានលក្ខណៈសំខាន់អ្វី?',
+        options: [
+          'ជាការហូរឈាមក្នុងខួរក្បាលជានិច្ច',
+          'ជាការឆ្លងមេរោគក្នុងខួរក្បាល',
+          'មានរោគសញ្ញាប្រព័ន្ធប្រសាទបណ្តោះអាសន្ន និងជាសញ្ញាព្រមាន Stroke',
+          'ជាដុំសាច់ក្នុងខួរក្បាល'
+        ],
+        correct: 2,
+        explanation: 'TIA ("Mini-Stroke") បង្ករោគសញ្ញាដូច Stroke មួយរយៈខ្លីហើយបាត់ទៅវិញដោយមិនបន្សល់ស្នាមខូចខាតអចិន្ត្រៃយ៍ ប៉ុន្តែវាជាសញ្ញាព្រមានហានិភ័យខ្ពស់នៃ Stroke ពិតប្រាកដ។'
+      },
+      {
+        id: 16, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើ Intracerebral Hemorrhage មានន័យដូចម្តេច?',
+        options: [
+          'ការស្ទះសរសៃឈាមខួរក្បាល',
+          'ការហូរឈាមក្នុងចន្លោះ Subarachnoid',
+          'ការស្ទះសរសៃឈាមបេះដូង',
+          'ការហូរឈាមនៅក្នុងជាលិកាខួរក្បាលផ្ទាល់'
+        ],
+        correct: 3,
+        explanation: 'ពាក្យ Intra (ខាងក្នុង) + Cerebral (ខួរក្បាល) + Hemorrhage (ការហូរឈាម) សំដៅលើការបែកសរសៃឈាម និងហូរឈាមចូលក្នុងសាច់ខួរក្បាលផ្ទាល់។'
+      },
+      {
+        id: 17, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'នៅពេលទទួលអ្នកជំងឺសង្ស័យ Stroke តើការវាយតម្លៃណាមួយត្រូវផ្តល់អាទិភាពមុនគេ?',
+        options: [
+          'Airway, Breathing និង Circulation (ABC)',
+          'កម្ពស់ និងទម្ងន់',
+          'ប្រវត្តិការទទួលទានអាហារ',
+          'សមត្ថភាពធ្វើសកម្មភាពប្រចាំថ្ងៃ'
+        ],
+        correct: 0,
+        explanation: 'ក្នុងគ្រាអាសន្នវេជ្ជសាស្ត្រគ្រប់ករណី ត្រូវវាយតម្លៃ និងរក្សាលំនឹង ABC (ផ្លូវដង្ហើម ការដកដង្ហើម និងចរន្តឈាម) ជាអាទិភាពទីមួយជានិច្ច។'
+      },
+      {
+        id: 18, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'ហេតុអ្វីបានជាគិលានុបដ្ឋាកត្រូវរក្សាអ្នកជំងឺ Stroke ឱ្យ NPO រហូតដល់ធ្វើ Swallowing Assessment?',
+        options: [
+          'ដើម្បីបន្ថយកម្រិតជាតិស្ករ',
+          'ដើម្បីការពារការស្លាក់ និង Aspiration',
+          'ដើម្បីបង្កើនសម្ពាធឈាម',
+          'ដើម្បីបង្កើនការបញ្ចេញទឹកនោម'
+        ],
+        correct: 1,
+        explanation: 'អ្នកជំងឺ Stroke ងាយមានបញ្ហាពិបាកលេប (Dysphagia) ដូច្នេះត្រូវហាមផឹក ឬបរិភោគតាមមាត់ (NPO) សិន ដើម្បីការពារការឈ្លក់ចូលសួត (Aspiration)។'
+      },
+      {
+        id: 19, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើហេតុអ្វីគិលានុបដ្ឋាកត្រូវពិនិត្យ Blood Glucose ចំពោះអ្នកជំងឺសង្ស័យ Stroke?',
+        options: [
+          'ដើម្បីវាយតម្លៃមុខងារតម្រងនោម',
+          'ដើម្បីកំណត់ប្រភេទការហូរឈាម',
+          'ព្រោះ Hypoglycemia អាចបង្ករោគសញ្ញាស្រដៀង Stroke',
+          'ដើម្បីវាយតម្លៃសមត្ថភាពលេប'
+        ],
+        correct: 2,
+        explanation: 'ការធ្លាក់ចុះជាតិស្ករក្នុងឈាមខ្លាំង (Hypoglycemia) អាចបង្ករោគសញ្ញាប្រព័ន្ធប្រសាទដូចជាវង្វេង និយាយមិនច្បាស់ ឬខ្សោយអវយវៈ ដែលច្រឡំជាមួយ Stroke (Stroke mimic)។'
+      },
+      {
+        id: 20, topic: 'stroke', topicLabel: 'Stroke',
+        q: 'តើផលវិបាកណាមួយដែលគិលានុបដ្ឋាកត្រូវប្រុងប្រយ័ត្នចំពោះអ្នកជំងឺ Stroke ដែលមានការលេបខ្សោយ?',
+        options: [
+          'ការកើនឡើងនៃការស្តាប់',
+          'ការកើនឡើងនៃកម្លាំងសាច់ដុំ',
+          'ការកើនឡើងនៃចំណង់អាហារ',
+          'Aspiration Pneumonia'
+        ],
+        correct: 3,
+        explanation: 'ពេលអ្នកជំងឺលេបខ្សោយ អាហារ ទឹក ឬទឹកមាត់អាចឈ្លក់ធ្លាក់ចូលផ្លូវដង្ហើម បង្កជាជំងឺរលាកសួតដោយការឈ្លក់ (Aspiration Pneumonia) ដែលមានគ្រោះថ្នាក់ដល់ជីវិត។'
+      },
+
+      // --- TOPIC 2: TRAUMATISME CRÂNIEN (20 Questions) ---
+      {
+        id: 21, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើការប៉ះទង្គិចក្បាល (Traumatisme Crânien) មានន័យដូចម្តេច?',
+        options: [
+          'ការរលាកស្រោមខួរក្បាលដោយមេរោគ',
+          'ការរងរបួសនៅក្បាលដោយកម្លាំងប៉ះទង្គិចពីខាងក្រៅ',
+          'ការស្ទះសរសៃឈាមខួរក្បាល',
+          'ការលូតលាស់មិនប្រក្រតីនៃកោសិកាខួរក្បាល'
+        ],
+        correct: 1,
+        explanation: 'Traumatisme Crânien សំដៅលើរាល់ការរងរបួសលើស្បែកក្បាល លលាដ៍ក្បាល ឬខួរក្បាលដែលបណ្តាលមកពីកម្លាំងប៉ះទង្គិចមេកានិចពីខាងក្រៅ។ (ចំណាំ៖ បានកែតម្រូវពីឯកសារដើមឱ្យត្រឹមត្រូវតាមវេជ្ជសាស្ត្រ)'
+      },
+      {
+        id: 22, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើមូលហេតុណាមួយជាមូលហេតុសំខាន់នៃការប៉ះទង្គិចក្បាល?',
+        options: [
+          'ការខ្វះជាតិដែក',
+          'ការឆ្លងមេរោគក្នុងឈាម',
+          'គ្រោះថ្នាក់ចរាចរណ៍',
+          'ជំងឺទឹកនោមផ្អែម'
+        ],
+        correct: 2,
+        explanation: 'គ្រោះថ្នាក់ចរាចរណ៍ (ជាពិសេសមិនពាក់មួកសុវត្ថិភាព) គឺជាមូលហេតុចម្បងបំផុតនៃការប៉ះទង្គិចក្បាលធ្ងន់ធ្ងរ។'
+      },
+      {
+        id: 23, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តាមមេរៀន តើក្រុមអាយុណាដែលមានហានិភ័យខ្ពស់នៃការប៉ះទង្គិចក្បាល?',
+        options: ['១៥–២៤ ឆ្នាំ', '២៥–៣៤ ឆ្នាំ', '៣៥–៤៤ ឆ្នាំ', '៤៥–៥៤ ឆ្នាំ'],
+        correct: 0,
+        explanation: 'យុវវ័យអាយុ ១៥–២៤ ឆ្នាំ គឺជាក្រុមដែលមានហានិភ័យខ្ពស់បំផុតដោយសារសកម្មភាពបើកបរ និងការលេងកីឡាប្រថុយប្រថាន។'
+      },
+      {
+        id: 24, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើស្រោមខួរក្បាល (Méninges) មានស្រទាប់ណាមួយស្ថិតនៅខាងក្រៅបំផុត?',
+        options: ['Pie-mère', 'Arachnoïde', 'Tissu cérébral', 'Dure-mère'],
+        correct: 3,
+        explanation: 'ស្រោមខួរក្បាលមាន ៣ ស្រទាប់ពីក្រៅទៅក្នុងគឺ Dure-mère (ក្រៅបំផុត និងក្រាស់រឹងមាំ), Arachnoïde (កណ្តាល) និង Pie-mère (ក្នុងបំផុតជាប់សាច់ខួរ)។'
+      },
+      {
+        id: 25, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើអ្វីជាមូលហេតុដែលធ្វើឱ្យសម្ពាធក្នុងលលាដ៍ក្បាលកើនឡើងក្រោយការប៉ះទង្គិច?',
+        options: [
+          'ការថយចុះនៃទំហំខួរក្បាល',
+          'ការហើមខួរក្បាល ឬការហូរឈាមក្នុងលលាដ៍ក្បាល',
+          'ការថយចុះនៃសម្ពាធឈាម',
+          'ការកើនឡើងនៃទំហំលលាដ៍ក្បាល'
+        ],
+        correct: 1,
+        explanation: 'ដោយសារលលាដ៍ក្បាលជាប្រអប់ឆ្អឹងរឹងមិនអាចពង្រីកបាន ការហើមខួរក្បាល (Edema) ឬការហូរឈាមកក (Hematoma) នឹងធ្វើឱ្យសម្ពាធក្នុងលលាដ៍ក្បាល (ICP) កើនឡើងភ្លាម។'
+      },
+      {
+        id: 26, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើការកើនឡើងនៃសម្ពាធក្នុងលលាដ៍ក្បាលអាចប៉ះពាល់ដល់លំហូរឈាមខួរក្បាលយ៉ាងដូចម្តេច?',
+        options: [
+          'ធ្វើឱ្យលំហូរឈាមកើនឡើងជានិច្ច',
+          'មិនប៉ះពាល់ដល់លំហូរឈាមទេ',
+          'ធ្វើឱ្យលំហូរឈាមទៅខួរក្បាលថយចុះ',
+          'ធ្វើឱ្យបរិមាណអុកស៊ីសែនក្នុងឈាមកើនឡើង'
+        ],
+        correct: 2,
+        explanation: 'តាមរូបមន្ត CPP = MAP - ICP នៅពេល ICP កើនឡើងខ្លាំង សម្ពាធបង្ហូរឈាមខួរក្បាល (CPP) នឹងថយចុះ បណ្តាលឱ្យខួរក្បាលខ្វះឈាម និងអុកស៊ីសែន។'
+      },
+      {
+        id: 27, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើការបាក់ឆ្អឹងក្បាលប្រភេទ Broyée មានលក្ខណៈដូចម្តេច?',
+        options: [
+          'ឆ្អឹងក្បាលបាក់ជាបំណែកតូចៗច្រើន',
+          'ឆ្អឹងក្បាលប្រេះជាបន្ទាត់តែមួយ',
+          'ឆ្អឹងក្បាលមិនមានការបាក់',
+          'មានតែការរហែកស្បែកក្បាលប៉ុណ្ណោះ'
+        ],
+        correct: 0,
+        explanation: 'Fracture broyée (Comminuted skull fracture) គឺជាការបាក់បែកឆ្អឹងក្បាលខ្ទេចជាបំណែកតូចៗច្រើន ចំណែកការប្រេះជាបន្ទាត់តែមួយហៅថា Fracture linéaire។ (ចំណាំ៖ បានកែតម្រូវពីឯកសារដើមឱ្យត្រឹមត្រូវតាមវេជ្ជសាស្ត្រ)'
+      },
+      {
+        id: 28, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើរោគសញ្ញាណាមួយជាសញ្ញាសំខាន់នៃការបាក់បាតឆ្អឹងក្បាល (Basilar Skull Fracture)?',
+        options: [
+          'ការហើមជើងទាំងពីរ',
+          'ការឈឺសន្លាក់ដៃ',
+          'ការឈឺពោះខ្លាំង',
+          'ការហូរទឹកខួរឆ្អឹងខ្នង (LCR/CSF) តាមច្រមុះ ឬត្រចៀក'
+        ],
+        correct: 3,
+        explanation: 'ការហូរទឹកខួរឆ្អឹងខ្នងថ្លាៗតាមច្រមុះ (Rhinorrhée) ឬត្រចៀក (Otorrhée) គឺជាសញ្ញាដ៏សំខាន់បញ្ជាក់ពីការបាក់បាតលលាដ៍ក្បាល និងរហែកស្រោមខួរ។'
+      },
+      {
+        id: 29, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើ Signe de Bataille សំដៅលើអ្វី?',
+        options: [
+          'ការជាំជុំវិញភ្នែក',
+          'ការជាំនៅក្រោយស្លឹកត្រចៀក',
+          'ការហើមលើថ្ងាស',
+          'ការខ្សោយសាច់ដុំមុខ'
+        ],
+        correct: 1,
+        explanation: 'Signe de Bataille (Battle\'s sign) គឺជាស្នាមជាំស្វាយនៅតំបន់ឆ្អឹងក្រោយស្លឹកត្រចៀក (Mastoid) ដែលជាសញ្ញាបញ្ជាក់ពីការបាក់បាតលលាដ៍ក្បាល (ចំណែកជាំជុំវិញភ្នែកហៅថា Raccoon eyes)។'
+      },
+      {
+        id: 30, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើផលវិបាកឆ្លងមេរោគណាមួយអាចកើតឡើងក្រោយការបាក់បាតឆ្អឹងក្បាលដែលមានការរហែក Dure-mère?',
+        options: [
+          'ជំងឺរលាកសួត',
+          'ជំងឺរលាកថ្លើម',
+          'ជំងឺរលាកស្រោមខួរក្បាល (Meningitis)',
+          'ជំងឺរលាកតម្រងនោម'
+        ],
+        correct: 2,
+        explanation: 'ការរហែក Dure-mère បង្កើតផ្លូវបើកចំហឱ្យមេរោគពីប្រហោងច្រមុះ ឬត្រចៀកចូលទៅក្នុងចន្លោះស្រោមខួរ បង្កជាជំងឺរលាកស្រោមខួរក្បាល (Meningitis)។'
+      },
+      {
+        id: 31, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើរបួសខួរក្បាលប្រភេទ Commotion (Concussion) មានលក្ខណៈណាមួយតាមមេរៀន?',
+        options: [
+          'មិនឃើញដុំឈាមកក ឬការហូរឈាមស្រោមខួរនៅលើរូបភាពពិនិត្យ',
+          'មានដុំឈាមកក Extradural ជានិច្ច',
+          'មានការបាក់ឆ្អឹងក្បាលជាបំណែកច្រើនជានិច្ច',
+          'មានដុំឈាមកក Intracerebral ជានិច្ច'
+        ],
+        correct: 0,
+        explanation: 'Commotion cérébrale ជាការរង្គើខួរក្បាលបណ្តោះអាសន្នដែលប៉ះពាល់មុខងារមួយរយៈខ្លី ប៉ុន្តែលើ CT Scan មិនមានឃើញការហូរឈាម ឬដុំឈាមកកឡើយ។'
+      },
+      {
+        id: 32, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើរូបភាព CT Scan នៃ Extradural Hematoma មានរាងលក្ខណៈណាមួយ?',
+        options: [
+          'រាងអឌ្ឍចន្ទ (Crescent)',
+          'រាងរង្វង់ពេញលេញ',
+          'រាងបន្ទាត់ត្រង់',
+          'រាងប៉ោងទាំងសងខាង (Biconvex)'
+        ],
+        correct: 3,
+        explanation: 'Extradural (Epidural) Hematoma កើតនៅចន្លោះលលាដ៍ក្បាល និង Dure-mère ហើយត្រូវបានកំណត់ព្រំដែនដោយស្នាមតឆ្អឹងក្បាល (Sutures) ទើបមានរាងប៉ោងសងខាងដូចកែវលែន (Biconvex/Lentiform)។'
+      },
+      {
+        id: 33, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើ Subdural Hematoma តាមមេរៀនមានប្រភពជាញឹកញាប់ពីសរសៃឈាមណា?',
+        options: [
+          'សរសៃឈាម Carotid Artery',
+          'សរសៃឈាម Bridging Veins',
+          'សរសៃឈាម Femoral Artery',
+          'សរសៃឈាម Pulmonary Vein'
+        ],
+        correct: 1,
+        explanation: 'Subdural Hematoma ភាគច្រើនបណ្តាលមកពីការដាច់រហែកសរសៃវ៉ែនតភ្ជាប់ (Bridging Veins) ដែលធ្វើឱ្យឈាមហូររាលដាលក្រោម Dure-mère មានរាងអឌ្ឍចន្ទ (Crescent)។'
+      },
+      {
+        id: 34, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តាមមេរៀន តើ Acute Subdural Hematoma ស្ថិតក្នុងរយៈពេលប៉ុន្មានក្រោយរបួស?',
+        options: ['៤–២០ ថ្ងៃ', '២១–៣០ ថ្ងៃ', 'តិចជាង ៣ ថ្ងៃ', 'លើសពី ៣០ ថ្ងៃ'],
+        correct: 2,
+        explanation: 'Subdural Hematoma បែងចែកជា ៣ ដំណាក់កាល៖ Acute (< ៣ ថ្ងៃ), Subacute (៤–២០ ថ្ងៃ) និង Chronic (> ២១ ថ្ងៃ)។'
+      },
+      {
+        id: 35, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើ Glasgow Coma Scale (GCS) វាយតម្លៃលើសមាសភាគសំខាន់ប៉ុន្មាន?',
+        options: [
+          '៣ គឺការបើកភ្នែក ការឆ្លើយតបដោយពាក្យសម្តី និងចលនា',
+          '២ គឺការដកដង្ហើម និងចង្វាក់បេះដូង',
+          '៤ គឺសម្ពាធឈាម ជីពចរ សីតុណ្ហភាព និងការដកដង្ហើម',
+          '៥ គឺការមើលឃើញ ការស្តាប់ ការនិយាយ ការដើរ និងការចងចាំ'
+        ],
+        correct: 0,
+        explanation: 'GCS វាយតម្លៃកម្រិតស្មារតីតាម ៣ សមាសភាគគឺ Eye opening (E: 1–4), Verbal response (V: 1–5) និង Motor response (M: 1–6)។'
+      },
+      {
+        id: 36, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើពិន្ទុសរុបនៃ GCS មានចន្លោះពីប៉ុន្មានដល់ប៉ុន្មាន?',
+        options: ['០–១០', '១–២០', '៥–២០', '៣–១៥'],
+        correct: 3,
+        explanation: 'ពិន្ទុអប្បបរមានៃ GCS គឺ ៣ (E1+V1+M1 — គ្មានការឆ្លើយតបសោះ) និងអតិបរមាគឺ ១៥ (E4+V5+M6 — ដឹងខ្លួនពេញលេញ)។'
+      },
+      {
+        id: 37, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តាមមេរៀន តើអ្នកជំងឺដែលមាន GCS ៧–៨ ត្រូវបានចាត់ទុកថាស្ថិតក្នុងស្ថានភាពណា?',
+        options: [
+          'របួសស្រាល',
+          'សន្លប់ធ្ងន់ (Coma Grave)',
+          'ស្មារតីធម្មតា',
+          'គ្មានការប៉ះពាល់ខួរក្បាល'
+        ],
+        correct: 1,
+        explanation: 'ពិន្ទុ GCS ≤ ៨ ត្រូវបានចាត់ទុកថាជាស្ថានភាពសន្លប់ធ្ងន់ធ្ងរ (Coma Grave) ដែលជាញឹកញាប់ត្រូវការការការពារផ្លូវដង្ហើម (Intubation)។'
+      },
+      {
+        id: 38, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'នៅពេលទទួលអ្នកជំងឺប៉ះទង្គិចក្បាល តើអាទិភាពដំបូងក្នុង Primary Survey គឺអ្វី?',
+        options: [
+          'វាស់ទម្ងន់អ្នកជំងឺ',
+          'ពិនិត្យប្រវត្តិអាឡែស៊ីជាមុន',
+          'ធានាផ្លូវដង្ហើម និងការពារឆ្អឹងកងក (Cervical Spine)',
+          'ផ្តល់អាហារដល់អ្នកជំងឺ'
+        ],
+        correct: 2,
+        explanation: 'ក្នុង Primary Survey (ATLS) សម្រាប់អ្នកជំងឺប៉ះទង្គិច អក្សរ A គឺ Airway maintenance WITH Cervical Spine protection ដើម្បីការពារការពិការដោយសារបាក់ឆ្អឹងកងក។'
+      },
+      {
+        id: 39, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើការថតរូបភាពណាមួយជាវិធីសំខាន់សម្រាប់កំណត់របួសខួរក្បាលក្រោយការប៉ះទង្គិច តាមមេរៀន?',
+        options: [
+          'CT Scan ខួរក្បាល',
+          'ECG',
+          'ការវាស់ជាតិស្ករក្នុងឈាម',
+          'ការពិនិត្យទឹកនោម'
+        ],
+        correct: 0,
+        explanation: 'CT Scan ខួរក្បាលគឺជាការពិនិត្យរហ័ស និងមានប្រសិទ្ធភាពបំផុតក្នុងគ្រាអាសន្នដើម្បីរកមើលការបាក់ឆ្អឹងលលាដ៍ និងការហូរឈាមស្រួចស្រាវក្នុងក្បាល។'
+      },
+      {
+        id: 40, topic: 'tc', topicLabel: 'Traumatisme Crânien',
+        q: 'តើគោលបំណងនៃការវះកាត់ Craniotomy និង Evacuation of Hematoma គឺអ្វី?',
+        options: [
+          'វាស់កម្រិតស្មារតី',
+          'ការពារការបាក់ឆ្អឹងដៃ',
+          'វាយតម្លៃចង្វាក់បេះដូង',
+          'យកដុំឈាមកកចេញ ដើម្បីកាត់បន្ថយការសង្កត់លើខួរក្បាល'
+        ],
+        correct: 3,
+        explanation: 'ការបើកឆ្អឹងលលាដ៍ (Craniotomy) ដើម្បីកាយយកដុំឈាមកកចេញជួយបន្ថយសម្ពាធក្នុងលលាដ៍ក្បាល (ICP) និងការពារការលៀនខួរក្បាល (Brain herniation)។'
+      },
+
+      // --- TOPIC 3: BRAIN TUMOR (13 Questions) ---
+      {
+        id: 41, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើដុំសាច់ខួរក្បាល (Brain Tumor) ជាអ្វី?',
+        options: [
+          'ការរលាកនៃស្រោមខួរក្បាល',
+          'ការលូតលាស់មិនប្រក្រតីនៃកោសិកាក្នុង ឬជុំវិញខួរក្បាល',
+          'ការស្ទះសរសៃឈាមខួរក្បាល',
+          'ការឆ្លងមេរោគក្នុងខួរក្បាល'
+        ],
+        correct: 1,
+        explanation: 'Brain Tumor គឺជាការរីកលូតលាស់ខុសប្រក្រតី និងមិនអាចគ្រប់គ្រងបាននៃកោសិកានៅក្នុងសាច់ខួរក្បាល ឬរចនាសម្ព័ន្ធជុំវិញខួរក្បាល។'
+      },
+      {
+        id: 42, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'ហេតុអ្វីបានជាដុំសាច់ខួរក្បាលប្រភេទ Benign អាចមានគ្រោះថ្នាក់?',
+        options: [
+          'ព្រោះវាតែងតែរាលដាលទៅសួត',
+          'ព្រោះវាជាមហារីកគ្រប់ករណី',
+          'ព្រោះវាអាចសង្កត់លើជាលិកាខួរក្បាល',
+          'ព្រោះវាបង្កឱ្យមានការឆ្លងមេរោគក្នុងឈាម'
+        ],
+        correct: 2,
+        explanation: 'ទោះបីដុំសាច់ស្លូត (Benign) មិនរាលដាលទៅសរីរាង្គផ្សេងក៏ដោយ ប៉ុន្តែក្នុងប្រអប់លលាដ៍ក្បាលដ៏ចង្អៀត វាអាចរីកធំហើយសង្កត់លើតំបន់ខួរក្បាលសំខាន់ៗ (Mass Effect)។'
+      },
+      {
+        id: 43, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើ Secondary Brain Tumor មានប្រភពមកពីណា?',
+        options: [
+          'ការរលាកស្រោមខួរក្បាល',
+          'ការប៉ះទង្គិចក្បាល',
+          'ការឆ្លងមេរោគក្នុងខួរក្បាល',
+          'មហារីកនៅសរីរាង្គផ្សេងដែលរាលដាលមកខួរក្បាល'
+        ],
+        correct: 3,
+        explanation: 'Secondary (Metastatic) Brain Tumor កើតពីកោសិកាមហារីកនៃសរីរាង្គផ្សេង (ដូចជា សួត សុដន់ ពោះវៀនធំ) ដែលរាលដាលតាមឈាមមកដុះក្នុងខួរក្បាល។'
+      },
+      {
+        id: 44, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើកត្តាណាមួយអាចពាក់ព័ន្ធនឹងការកើតដុំសាច់ខួរក្បាល?',
+        options: [
+          'ការហាត់ប្រាណទៀងទាត់',
+          'ការប៉ះពាល់នឹង Ionizing Radiation ទៅកាន់ក្បាល',
+          'ការផឹកទឹកច្រើន',
+          'ការទទួលទានអាហារទៀងទាត់'
+        ],
+        correct: 1,
+        explanation: 'ការទទួលរងកាំរស្មីអ៊ីយ៉ុង (Ionizing Radiation) កម្រិតខ្ពស់ទៅលើក្បាល គឺជាកត្តាប្រឈមបរិស្ថានមួយដែលត្រូវបានបញ្ជាក់ច្បាស់លាស់សម្រាប់ដុំសាច់ខួរក្បាល។'
+      },
+      {
+        id: 45, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើរោគសញ្ញារបស់អ្នកជំងឺដុំសាច់ខួរក្បាលអាស្រ័យសំខាន់លើអ្វី?',
+        options: [
+          'ទីតាំង ទំហំ និងល្បឿនលូតលាស់របស់ដុំសាច់',
+          'កម្ពស់ និងទម្ងន់របស់អ្នកជំងឺ',
+          'ប្រភេទអាហារដែលអ្នកជំងឺទទួលទាន',
+          'រយៈពេលនៃការគេងប្រចាំថ្ងៃ'
+        ],
+        correct: 0,
+        explanation: 'តំបន់នីមួយៗនៃខួរក្បាលមានមុខងារផ្សេងគ្នា ដូច្នេះរោគសញ្ញាអាស្រ័យលើទីតាំងដែលដុំសាច់សង្កត់ ទំហំ និងល្បឿននៃការរីកធំរបស់វា។'
+      },
+      {
+        id: 46, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើរោគសញ្ញាណាមួយបង្ហាញពីការប៉ះពាល់ដល់មុខងារប្រព័ន្ធប្រសាទ?',
+        options: [
+          'ឈឺពោះ និងរាក',
+          'ក្អក និងហៀរសំបោរ',
+          'ខ្សោយដៃ ឬជើង និងពិបាកនិយាយ',
+          'ឈឺសន្លាក់ និងរមាស់ស្បែក'
+        ],
+        correct: 2,
+        explanation: 'ការខ្សោយអវយវៈ (Motor deficit) និងការពិបាកនិយាយ (Aphasia) គឺជារោគសញ្ញាប្រព័ន្ធប្រសាទតាមតំបន់ (Focal neurological deficits) ដែលកើតពីការសង្កត់លើសរសៃប្រសាទខួរក្បាល។'
+      },
+      {
+        id: 47, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើ CT Brain អាចជួយវាយតម្លៃអ្វីបាន?',
+        options: [
+          'មុខងារតម្រងនោម',
+          'ទីតាំងដុំសាច់ Brain Edema និង Mass Effect',
+          'កម្រិតជាតិស្ករក្នុងឈាម',
+          'សមត្ថភាពសួតក្នុងការផ្លាស់ប្តូរឧស្ម័ន'
+        ],
+        correct: 1,
+        explanation: 'CT Brain ជួយពិនិត្យមើលដុំសាច់ ការហើមជុំវិញដុំសាច់ (Brain Edema) និងការរុញច្រានរចនាសម្ព័ន្ធខួរក្បាល (Mass Effect / Midline shift) បានយ៉ាងរហ័ស។'
+      },
+      {
+        id: 48, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើការពិនិត្យណាមួយផ្តល់រូបភាពខួរក្បាល និងភាពមិនប្រក្រតីបានលម្អិតជាងរវាង CT និង MRI?',
+        options: ['Chest X-ray', 'ECG', 'MRI', 'Abdominal Ultrasound'],
+        correct: 2,
+        explanation: 'MRI (Magnetic Resonance Imaging) ផ្តល់រូបភាពជាលិកាទន់នៃខួរក្បាល និងព្រំដែនដុំសាច់បានច្បាស់ និងលម្អិតជាង CT Scan។'
+      },
+      {
+        id: 49, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើគោលបំណងសំខាន់នៃការធ្វើ Biopsy គឺអ្វី?',
+        options: [
+          'កាត់បន្ថយការឈឺក្បាល',
+          'វាស់សម្ពាធក្នុងលលាដ៍ក្បាល',
+          'ព្យាបាលការប្រកាច់',
+          'កំណត់ប្រភេទ និងលក្ខណៈរបស់ដុំសាច់'
+        ],
+        correct: 3,
+        explanation: 'Biopsy គឺការច្រឹបយកសំណាកជាលិកាដុំសាច់ទៅវិភាគក្រោមមីក្រូទស្សន៍ ដើម្បីបញ្ជាក់ច្បាស់ថាជាដុំសាច់ស្លូត ឬកាច និងកម្រិតធ្ងន់ធ្ងរ (Grade)។'
+      },
+      {
+        id: 50, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើគោលបំណងមួយនៃការវះកាត់ Brain Tumor គឺអ្វី?',
+        options: [
+          'យកដុំសាច់ចេញ និងកាត់បន្ថយការសង្កត់លើខួរក្បាល',
+          'បង្កើនសម្ពាធក្នុងលលាដ៍ក្បាល',
+          'បង្កើនទំហំដុំសាច់',
+          'បញ្ឈប់ការតាមដានប្រព័ន្ធប្រសាទ'
+        ],
+        correct: 0,
+        explanation: 'ការវះកាត់មានគោលបំណងកាត់យកដុំសាច់ចេញឱ្យបានច្រើនបំផុតតាមដែលអាចធ្វើបានដោយសុវត្ថិភាព ដើម្បីបន្ថយការសង្កត់លើខួរក្បាល និងបន្ធូរបន្ថយរោគសញ្ញា។'
+      },
+      {
+        id: 51, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើ Radiation Therapy មានគោលបំណងអ្វីក្នុងការព្យាបាល Brain Tumor?',
+        options: [
+          'វាស់ទំហំដុំសាច់',
+          'គ្រប់គ្រង ឬបំផ្លាញកោសិកាដុំសាច់ដោយកាំរស្មី',
+          'យកជាលិកាទៅពិនិត្យ',
+          'វាយតម្លៃកម្រិតស្មារតី'
+        ],
+        correct: 1,
+        explanation: 'ការព្យាបាលដោយកាំរស្មី (Radiation Therapy) ប្រើថាមពលកាំរស្មីខ្ពស់ដើម្បីបំផ្លាញ DNA របស់កោសិកាដុំសាច់ និងទប់ស្កាត់ការលូតលាស់របស់វា។'
+      },
+      {
+        id: 52, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'អ្នកជំងឺ Brain Tumor មាន GCS ថយចុះពី ១៥ មក ១២។ តើគិលានុបដ្ឋាកគួរធ្វើអ្វីជាអាទិភាព?',
+        options: [
+          'រង់ចាំវេនបន្ទាប់',
+          'ណែនាំឱ្យអ្នកជំងឺដើរហាត់ប្រាណ',
+          'បញ្ឈប់ការតាមដានស្មារតី',
+          'វាយតម្លៃប្រព័ន្ធប្រសាទឡើងវិញ និងរាយការណ៍ជាបន្ទាន់'
+        ],
+        correct: 3,
+        explanation: 'ការធ្លាក់ចុះ GCS ចាប់ពី ២ ពិន្ទុឡើងទៅគឺជាសញ្ញាអាសន្ននៃការកើនឡើងសម្ពាធក្នុងលលាដ៍ក្បាល (ICP) ឬការហូរឈាម ដែលត្រូវវាយតម្លៃឡើងវិញ និងរាយការណ៍ជូនវេជ្ជបណ្ឌិតជាបន្ទាន់។'
+      },
+      {
+        id: 53, topic: 'tumor', topicLabel: 'Brain Tumor',
+        q: 'តើការអប់រំសុខភាពណាមួយសមស្របបំផុតសម្រាប់អ្នកជំងឺ Brain Tumor មុនចេញពីមន្ទីរពេទ្យ?',
+        options: [
+          'ឈប់ថ្នាំដោយខ្លួនឯងពេលមានអារម្មណ៍ធូរស្រាល',
+          'មិនចាំបាច់មកពិនិត្យតាមការណាត់',
+          'មិនចាំបាច់រាយការណ៍ពេលមានខ្សោយដៃជើងថ្មី',
+          'លេបថ្នាំតាមវេជ្ជបញ្ជា មកតាមការណាត់ និងរាយការណ៍រោគសញ្ញាប្រព័ន្ធប្រសាទថ្មី'
+        ],
+        correct: 3,
+        explanation: 'ការប្រកាន់ខ្ជាប់វេជ្ជបញ្ជា (ដូចជាថ្នាំប្រឆាំងការប្រកាច់ ឬ Steroids) ការមកពិនិត្យតាមដានទៀងទាត់ និងការស្គាល់សញ្ញាព្រមានថ្មីៗ គឺជាគន្លឹះសុវត្ថិភាពក្រោយចេញពីពេទ្យ។'
+      }
+    ];
+
+    const OPTION_LABELS = ['ក', 'ខ', 'គ', 'ឃ'];
+    const STORAGE_KEY = 'neuromaster_kh_v1';
+
+    // =========================================================================
+    // 2. USER STATE & PERSISTENCE (localStorage)
+    // =========================================================================
+    let userData = {
+      xp: 0,
+      bestStreak: 0,
+      bestScores: { stroke: null, tc: null, tumor: null, all: null },
+      masteredIds: [],
+      wrongIds: [],
+      soundOn: true,
+      darkMode: false
+    };
+
+    function loadUserData() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          userData = { ...userData, ...parsed };
+          if (!userData.bestScores) userData.bestScores = { stroke: null, tc: null, tumor: null, all: null };
+          if (!Array.isArray(userData.masteredIds)) userData.masteredIds = [];
+          if (!Array.isArray(userData.wrongIds)) userData.wrongIds = [];
+        }
+      } catch (e) {
+        console.warn('Could not load saved state:', e);
+      }
+    }
+
+    function saveUserData() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(userData));
+      } catch (e) {
+        console.warn('Could not save state:', e);
+      }
+    }
+
+    // =========================================================================
+    // 3. WEB AUDIO API SOUND EFFECTS
+    // =========================================================================
+    let audioCtx = null;
+    function getAudioCtx() {
+      if (!audioCtx) {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (Ctx) audioCtx = new Ctx();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+      return audioCtx;
+    }
+
+    function playSound(type) {
+      if (!userData.soundOn) return;
+      try {
+        const ctx = getAudioCtx();
+        if (!ctx) return;
+        const now = ctx.currentTime;
+
+        if (type === 'correct') {
+          [523.25, 659.25].forEach((freq, i) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now + i * 0.08);
+            gain.gain.setValueAtTime(0.001, now + i * 0.08);
+            gain.gain.exponentialRampToValueAtTime(0.14, now + i * 0.08 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.08 + 0.25);
+            osc.connect(gain).connect(ctx.destination);
+            osc.start(now + i * 0.08);
+            osc.stop(now + i * 0.08 + 0.26);
+          });
+        } else if (type === 'wrong') {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(220, now);
+          osc.frequency.linearRampToValueAtTime(165, now + 0.22);
+          gain.gain.setValueAtTime(0.14, now);
+          gain.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+          osc.connect(gain).connect(ctx.destination);
+          osc.start(now);
+          osc.stop(now + 0.27);
+        } else if (type === 'fanfare') {
+          [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(freq, now + i * 0.1);
+            gain.gain.setValueAtTime(0.001, now + i * 0.1);
+            gain.gain.exponentialRampToValueAtTime(0.15, now + i * 0.1 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.1 + 0.35);
+            osc.connect(gain).connect(ctx.destination);
+            osc.start(now + i * 0.1);
+            osc.stop(now + i * 0.1 + 0.36);
+          });
+        }
+      } catch (e) {}
+    }
+
+    function toggleSound() {
+      userData.soundOn = !userData.soundOn;
+      saveUserData();
+      updateSoundUI();
+      showToast(userData.soundOn ? '🔊 បានបើកសំឡេង' : '🔇 បានបិទសំឡេង');
+    }
+
+    function updateSoundUI() {
+      document.getElementById('icon-sound-on').classList.toggle('hidden', !userData.soundOn);
+      document.getElementById('icon-sound-off').classList.toggle('hidden', userData.soundOn);
+    }
+
+    // =========================================================================
+    // 4. THEME & NAVIGATION
+    // =========================================================================
+    function applyTheme() {
+      document.documentElement.classList.toggle('dark', userData.darkMode);
+    }
+
+    function toggleTheme() {
+      userData.darkMode = !userData.darkMode;
+      saveUserData();
+      applyTheme();
+    }
+
+    function navigate(view) {
+      stopTimer();
+      ['home', 'quiz', 'results'].forEach(v => {
+        document.getElementById(`view-${v}`).classList.toggle('hidden', v !== view);
+      });
+      if (view === 'home') renderDashboard();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function switchHomeTab(tab) {
+      const isQuiz = tab === 'quiz';
+      document.getElementById('subview-quiz').classList.toggle('hidden', !isQuiz);
+      document.getElementById('subview-study').classList.toggle('hidden', isQuiz);
+
+      const qBtn = document.getElementById('tab-quiz-btn');
+      const sBtn = document.getElementById('tab-study-btn');
+      if (isQuiz) {
+        qBtn.className = 'flex-1 py-2.5 px-4 rounded-xl text-sm font-bold transition-all bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm';
+        sBtn.className = 'flex-1 py-2.5 px-4 rounded-xl text-sm font-bold transition-all text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white';
+      } else {
+        sBtn.className = 'flex-1 py-2.5 px-4 rounded-xl text-sm font-bold transition-all bg-white dark:bg-slate-900 text-teal-700 dark:text-teal-300 shadow-sm';
+        qBtn.className = 'flex-1 py-2.5 px-4 rounded-xl text-sm font-bold transition-all text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white';
+      }
+    }
+
+    function showToast(msg) {
+      const t = document.getElementById('toast');
+      t.textContent = msg;
+      t.classList.remove('hidden');
+      clearTimeout(window._toastTimer);
+      window._toastTimer = setTimeout(() => t.classList.add('hidden'), 2400);
+    }
+
+    // =========================================================================
+    // 5. DASHBOARD RENDERING & GCS CALCULATOR
+    // =========================================================================
+    function renderDashboard() {
+      const level = Math.floor(userData.xp / 150) + 1;
+      document.getElementById('stat-level').textContent = `Lv.${level}`;
+      document.getElementById('stat-xp').textContent = userData.xp;
+      document.getElementById('stat-streak').textContent = userData.bestStreak;
+
+      const masteredCount = userData.masteredIds.length;
+      const pct = Math.round((masteredCount / QUESTIONS.length) * 100);
+      document.getElementById('stat-mastery-text').textContent = `${masteredCount} / ${QUESTIONS.length} (${pct}%)`;
+      document.getElementById('stat-mastery-bar').style.width = `${pct}%`;
+
+      document.getElementById('wrong-count-badge').textContent = userData.wrongIds.length;
+
+      ['stroke', 'tc', 'tumor', 'all'].forEach(mod => {
+        const el = document.getElementById(`best-${mod}`);
+        const best = userData.bestScores[mod];
+        if (best !== null && best !== undefined) {
+          el.textContent = `ពិន្ទុខ្ពស់បំផុត៖ ${best}%`;
+          el.className = 'px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300';
+        } else {
+          el.textContent = 'មិនទាន់លេង';
+        }
+      });
+    }
+
+    function updateGCS() {
+      const e = parseInt(document.getElementById('gcs-e').value, 10);
+      const v = parseInt(document.getElementById('gcs-v').value, 10);
+      const m = parseInt(document.getElementById('gcs-m').value, 10);
+      const total = e + v + m;
+      const badge = document.getElementById('gcs-badge');
+
+      if (total <= 8) {
+        badge.textContent = `GCS = ${total} (សន្លប់ធ្ងន់ / Coma Grave)`;
+        badge.className = 'px-3 py-1 rounded-full text-xs font-extrabold bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-300';
+      } else if (total <= 12) {
+        badge.textContent = `GCS = ${total} (មធ្យម / Moderate)`;
+        badge.className = 'px-3 py-1 rounded-full text-xs font-extrabold bg-amber-100 dark:bg-amber-900/60 text-amber-700 dark:text-amber-300';
+      } else {
+        badge.textContent = `GCS = ${total} (ស្រាល/ធម្មតា)`;
+        badge.className = 'px-3 py-1 rounded-full text-xs font-extrabold bg-emerald-100 dark:bg-emerald-900/60 text-emerald-700 dark:text-emerald-300';
+      }
+    }
+
+    // =========================================================================
+    // 6. QUIZ ENGINE
+    // =========================================================================
+    let session = {
+      mode: 'all',
+      questions: [],
+      answers: [], // null or selected index (0..3) or -1 for timeout
+      currentIdx: 0,
+      streak: 0,
+      xpEarned: 0,
+      timed: false,
+      timerSeconds: 30,
+      timerInterval: null
+    };
+
+    function shuffleArray(arr) {
+      const copy = [...arr];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    }
+
+    function startQuiz(mode, customQuestions = null) {
+      let pool = [];
+      if (customQuestions) {
+        pool = [...customQuestions];
+      } else if (mode === 'all') {
+        pool = [...QUESTIONS];
+      } else if (mode === 'wrong') {
+        pool = QUESTIONS.filter(q => userData.wrongIds.includes(q.id));
+        if (pool.length === 0) {
+          showToast('🎉 អស្ចារ្យ! អ្នកមិនមានសំណួរធ្លាប់ឆ្លើយខុសទេ។');
+          return;
+        }
+      } else {
+        pool = QUESTIONS.filter(q => q.topic === mode);
+      }
+
+      const shouldShuffle = document.getElementById('toggle-shuffle').checked;
+      if (shouldShuffle) pool = shuffleArray(pool);
+
+      session = {
+        mode,
+        questions: pool,
+        answers: new Array(pool.length).fill(null),
+        currentIdx: 0,
+        streak: 0,
+        xpEarned: 0,
+        timed: document.getElementById('toggle-timer').checked,
+        timerSeconds: 30,
+        timerInterval: null
+      };
+
+      navigate('quiz');
+      renderQuestion();
+    }
+
+    function exitQuiz() {
+      stopTimer();
+      navigate('home');
+    }
+
+    function stopTimer() {
+      if (session.timerInterval) {
+        clearInterval(session.timerInterval);
+        session.timerInterval = null;
+      }
+    }
+
+    function startTimer() {
+      stopTimer();
+      const label = document.getElementById('quiz-timer-label');
+      const track = document.getElementById('quiz-timer-track');
+      const bar = document.getElementById('quiz-timer-bar');
+
+      if (!session.timed || session.answers[session.currentIdx] !== null) {
+        label.classList.add('hidden');
+        track.classList.add('hidden');
+        return;
+      }
+
+      session.timerSeconds = 30;
+      label.classList.remove('hidden');
+      track.classList.remove('hidden');
+      label.textContent = `⏱️ ${session.timerSeconds}s`;
+      bar.style.width = '100%';
+      bar.className = 'h-full bg-indigo-500 transition-all duration-1000 linear';
+
+      session.timerInterval = setInterval(() => {
+        session.timerSeconds--;
+        label.textContent = `⏱️ ${session.timerSeconds}s`;
+        const pct = Math.max(0, (session.timerSeconds / 30) * 100);
+        bar.style.width = `${pct}%`;
+
+        if (session.timerSeconds <= 8) {
+          bar.className = 'h-full bg-rose-500 transition-all duration-1000 linear';
+        }
+        if (session.timerSeconds <= 0) {
+          stopTimer();
+          handleSelectOption(-1); // Timeout
+        }
+      }, 1000);
+    }
+
+    function renderQuestion() {
+      const q = session.questions[session.currentIdx];
+      const userAns = session.answers[session.currentIdx];
+      const total = session.questions.length;
+
+      // Update top indicators
+      document.getElementById('quiz-progress-label').textContent = `សំណួរទី ${session.currentIdx + 1} / ${total}`;
+      document.getElementById('quiz-progress-bar').style.width = `${((session.currentIdx + 1) / total) * 100}%`;
+      document.getElementById('quiz-streak-pill').textContent = `🔥 ${session.streak}`;
+      document.getElementById('quiz-xp-pill').textContent = `⭐ +${session.xpEarned} XP`;
+
+      // Topic badge color
+      const badge = document.getElementById('q-topic-badge');
+      badge.textContent = q.topicLabel;
+      if (q.topic === 'stroke') {
+        badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-teal-100 dark:bg-teal-900/50 text-teal-700 dark:text-teal-300';
+      } else if (q.topic === 'tc') {
+        badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300';
+      } else {
+        badge.className = 'px-3 py-1 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300';
+      }
+
+      document.getElementById('q-text').textContent = q.q;
+
+      // Render Options
+      const optionsContainer = document.getElementById('q-options');
+      optionsContainer.innerHTML = '';
+
+      q.options.forEach((optText, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.disabled = userAns !== null;
+        btn.onclick = () => handleSelectOption(idx);
+
+        let stateClasses = 'bg-white dark:bg-slate-900/90 border-slate-200 dark:border-slate-700 hover:border-teal-400 dark:hover:border-teal-500 hover:bg-teal-50/40 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100';
+        let badgeClasses = 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300';
+        let rightTag = '';
+
+        if (userAns !== null) {
+          if (idx === q.correct) {
+            stateClasses = 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-500 text-emerald-900 dark:text-emerald-100 ring-2 ring-emerald-500/20';
+            badgeClasses = 'bg-emerald-500 text-white';
+            rightTag = '<span class="ml-auto shrink-0 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500 text-white">✓ ចម្លើយត្រឹមត្រូវ</span>';
+          } else if (idx === userAns) {
+            stateClasses = 'bg-rose-50 dark:bg-rose-950/50 border-rose-500 text-rose-900 dark:text-rose-100';
+            badgeClasses = 'bg-rose-500 text-white';
+            rightTag = '<span class="ml-auto shrink-0 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-rose-500 text-white">✕ ជម្រើសរបស់អ្នក</span>';
+          } else {
+            stateClasses = 'bg-slate-50/60 dark:bg-slate-900/40 border-slate-200/60 dark:border-slate-800 text-slate-400 dark:text-slate-500 opacity-70';
+          }
+        }
+
+        btn.className = `w-full text-left p-3.5 sm:p-4 rounded-2xl border-2 transition-all flex items-center gap-3.5 ${stateClasses}`;
+        btn.innerHTML = `
+          <span class="w-8 h-8 rounded-xl font-bold text-sm flex items-center justify-center shrink-0 transition-colors ${badgeClasses}">${OPTION_LABELS[idx]}</span>
+          <span class="text-sm sm:text-base font-medium leading-snug">${optText}</span>
+          ${rightTag}
+        `;
+        optionsContainer.appendChild(btn);
+      });
+
+      // Render Feedback Box if already answered
+      const fbBox = document.getElementById('feedback-box');
+      if (userAns !== null) {
+        const isCorrect = userAns === q.correct;
+        fbBox.classList.remove('hidden');
+        if (isCorrect) {
+          fbBox.className = 'rounded-2xl p-4 sm:p-5 border bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-100 animate-pop space-y-1.5';
+          document.getElementById('feedback-title').innerHTML = '<span>🎉 ត្រឹមត្រូវ! អស្ចារ្យណាស់!</span>';
+        } else {
+          fbBox.className = 'rounded-2xl p-4 sm:p-5 border bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-900 dark:text-rose-100 animate-pop space-y-1.5';
+          const reason = userAns === -1 ? '⏱️ អស់ពេលកំណត់!' : 'មិនទាន់ត្រឹមត្រូវទេ!';
+          document.getElementById('feedback-title').innerHTML = `<span>❌ ${reason} ចម្លើយត្រឹមត្រូវគឺ «${OPTION_LABELS[q.correct]}»</span>`;
+        }
+        document.getElementById('feedback-explanation').textContent = q.explanation;
+      } else {
+        fbBox.classList.add('hidden');
+      }
+
+      // Navigation buttons
+      document.getElementById('btn-prev').disabled = session.currentIdx === 0;
+      const nextBtn = document.getElementById('btn-next');
+      if (session.currentIdx === total - 1) {
+        nextBtn.textContent = 'មើលលទ្ធផល 🏁';
+      } else {
+        nextBtn.textContent = 'សំណួរបន្ទាប់ →';
+      }
+
+      startTimer();
+    }
+
+    function handleSelectOption(selectedIdx) {
+      if (session.answers[session.currentIdx] !== null) return;
+      stopTimer();
+
+      const q = session.questions[session.currentIdx];
+      session.answers[session.currentIdx] = selectedIdx;
+
+      const isCorrect = selectedIdx === q.correct;
+      if (isCorrect) {
+        session.streak++;
+        if (session.streak > userData.bestStreak) userData.bestStreak = session.streak;
+        const gained = 10 + (session.streak >= 3 ? 5 : 0);
+        session.xpEarned += gained;
+        userData.xp += gained;
+
+        if (!userData.masteredIds.includes(q.id)) userData.masteredIds.push(q.id);
+        userData.wrongIds = userData.wrongIds.filter(id => id !== q.id);
+        playSound('correct');
+      } else {
+        session.streak = 0;
+        if (!userData.wrongIds.includes(q.id)) userData.wrongIds.push(q.id);
+        playSound('wrong');
+        const card = document.getElementById('question-card');
+        card.classList.remove('animate-shake');
+        void card.offsetWidth;
+        card.classList.add('animate-shake');
+      }
+
+      saveUserData();
+      renderQuestion();
+    }
+
+    function nextQuestion() {
+      if (session.currentIdx < session.questions.length - 1) {
+        session.currentIdx++;
+        renderQuestion();
+      } else {
+        finishQuiz();
+      }
+    }
+
+    function prevQuestion() {
+      if (session.currentIdx > 0) {
+        session.currentIdx--;
+        renderQuestion();
+      }
+    }
+
+    // Question Map Modal
+    function openQuestionMap() {
+      const grid = document.getElementById('map-grid');
+      grid.innerHTML = '';
+      session.questions.forEach((q, i) => {
+        const ans = session.answers[i];
+        const btn = document.createElement('button');
+        btn.textContent = i + 1;
+        btn.onclick = () => {
+          session.currentIdx = i;
+          closeQuestionMap();
+          renderQuestion();
+        };
+
+        let cls = 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300';
+        if (ans !== null) {
+          cls = ans === q.correct ? 'bg-emerald-500 text-white' : 'bg-rose-500 text-white';
+        }
+        if (i === session.currentIdx) {
+          cls += ' ring-2 ring-indigo-500 ring-offset-2 dark:ring-offset-slate-900';
+        }
+        btn.className = `h-10 rounded-xl font-bold font-latin text-sm transition-transform hover:scale-105 ${cls}`;
+        grid.appendChild(btn);
+      });
+      document.getElementById('modal-map').classList.remove('hidden');
+    }
+
+    function closeQuestionMap() {
+      document.getElementById('modal-map').classList.add('hidden');
+    }
+
+    // =========================================================================
+    // 7. RESULTS & ANALYTICS SCREEN
+    // =========================================================================
+    function finishQuiz() {
+      stopTimer();
+      const total = session.questions.length;
+      let correctCount = 0;
+      let wrongCount = 0;
+
+      session.questions.forEach((q, i) => {
+        if (session.answers[i] === q.correct) correctCount++;
+        else wrongCount++;
+      });
+
+      const pct = Math.round((correctCount / total) * 100);
+
+      // Save personal best
+      if (['stroke', 'tc', 'tumor', 'all'].includes(session.mode)) {
+        if (userData.bestScores[session.mode] === null || pct > userData.bestScores[session.mode]) {
+          userData.bestScores[session.mode] = pct;
+          saveUserData();
+        }
+      }
+
+      navigate('results');
+      if (pct >= 70) playSound('fanfare');
+
+      // Rank Badge
+      const rankEl = document.getElementById('result-rank-badge');
+      if (pct >= 90) {
+        rankEl.textContent = '🏆 អ្នកជំនាញប្រព័ន្ធប្រសាទ (Neuro Master)';
+        rankEl.className = 'inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-sm font-bold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300';
+      } else if (pct >= 75) {
+        rankEl.textContent = '🌟 សិស្សពូកែ (Excellent)';
+        rankEl.className = 'inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-sm font-bold bg-teal-100 dark:bg-teal-900/50 text-teal-700 dark:text-teal-300';
+      } else if (pct >= 50) {
+        rankEl.textContent = '📈 កំពុងរីកចម្រើន (Good Progress)';
+        rankEl.className = 'inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-sm font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300';
+      } else {
+        rankEl.textContent = '💪 ត្រូវហ្វឹកហាត់បន្ថែម (Keep Practicing)';
+        rankEl.className = 'inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-sm font-bold bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300';
+      }
+
+      // Numbers & Ring Animation
+      document.getElementById('result-percent').textContent = `${pct}%`;
+      document.getElementById('result-score').textContent = `${correctCount}/${total}`;
+      document.getElementById('result-xp').textContent = `+${session.xpEarned}`;
+      document.getElementById('result-wrong-count').textContent = wrongCount;
+
+      const circle = document.getElementById('result-ring-circle');
+      circle.style.strokeDashoffset = 339.292;
+      circle.style.stroke = pct >= 75 ? '#10b981' : pct >= 50 ? '#f59e0b' : '#f43f5e';
+      setTimeout(() => {
+        circle.style.strokeDashoffset = 339.292 - (339.292 * pct) / 100;
+      }, 60);
+
+      // Retry Missed Button
+      document.getElementById('btn-retry-missed').classList.toggle('hidden', wrongCount === 0);
+
+      // Topic Breakdown if All Topics
+      const bdWrap = document.getElementById('result-breakdown');
+      const bdList = document.getElementById('result-breakdown-list');
+      if (session.mode === 'all') {
+        bdWrap.classList.remove('hidden');
+        bdList.innerHTML = '';
+        const topics = [
+          { key: 'stroke', name: 'Stroke' },
+          { key: 'tc', name: 'Traumatisme Crânien' },
+          { key: 'tumor', name: 'Brain Tumor' }
+        ];
+        topics.forEach(t => {
+          const qs = session.questions.map((q, i) => ({ q, ans: session.answers[i] })).filter(x => x.q.topic === t.key);
+          const ok = qs.filter(x => x.ans === x.q.correct).length;
+          const div = document.createElement('div');
+          div.className = 'p-3 rounded-2xl bg-slate-100 dark:bg-slate-800/80 flex items-center justify-between';
+          div.innerHTML = `<span class="text-xs font-bold text-slate-700 dark:text-slate-200">${t.name}</span><span class="text-sm font-extrabold font-latin text-teal-600 dark:text-teal-400">${ok}/${qs.length}</span>`;
+          bdList.appendChild(div);
+        });
+      } else {
+        bdWrap.classList.add('hidden');
+      }
+
+      renderReviewList('all');
+    }
+
+    function renderReviewList(filter) {
+      const fAll = document.getElementById('filter-all');
+      const fWrong = document.getElementById('filter-wrong');
+      if (filter === 'all') {
+        fAll.className = 'px-3 py-1.5 rounded-lg bg-white dark:bg-slate-700 text-teal-700 dark:text-teal-300 shadow-sm';
+        fWrong.className = 'px-3 py-1.5 rounded-lg text-slate-500 dark:text-slate-400';
+      } else {
+        fWrong.className = 'px-3 py-1.5 rounded-lg bg-white dark:bg-slate-700 text-rose-600 dark:text-rose-300 shadow-sm';
+        fAll.className = 'px-3 py-1.5 rounded-lg text-slate-500 dark:text-slate-400';
+      }
+
+      const list = document.getElementById('review-list');
+      list.innerHTML = '';
+
+      const items = session.questions
+        .map((q, i) => ({ q, idx: i, ans: session.answers[i] }))
+        .filter(item => filter === 'all' || item.ans !== item.q.correct);
+
+      if (items.length === 0) {
+        list.innerHTML = '<div class="text-center py-6 text-sm text-emerald-600 dark:text-emerald-400 font-bold">🎉 មិនមានសំណួរឆ្លើយខុសទេ! អ្នកឆ្លើយត្រូវទាំងអស់!</div>';
+        return;
+      }
+
+      items.forEach(({ q, idx, ans }) => {
+        const isCorrect = ans === q.correct;
+        const userText = ans === null ? 'មិនបានឆ្លើយ' : ans === -1 ? 'អស់ពេល' : `${OPTION_LABELS[ans]}. ${q.options[ans]}`;
+        const correctText = `${OPTION_LABELS[q.correct]}. ${q.options[q.correct]}`;
+
+        const card = document.createElement('div');
+        card.className = `p-4 rounded-2xl border ${isCorrect ? 'bg-emerald-50/40 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/60' : 'bg-rose-50/40 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900/60'} space-y-2`;
+        card.innerHTML = `
+          <div class="flex items-start justify-between gap-2">
+            <div class="text-sm font-bold text-slate-900 dark:text-white">${idx + 1}. ${q.q}</div>
+            <span class="shrink-0 text-xs font-bold px-2.5 py-0.5 rounded-full ${isCorrect ? 'bg-emerald-500 text-white' : 'bg-rose-500 text-white'}">${isCorrect ? '✓ ត្រូវ' : '✕ ខុស'}</span>
+          </div>
+          ${!isCorrect ? `<div class="text-xs text-rose-700 dark:text-rose-300"><strong>ជម្រើសរបស់អ្នក៖</strong> ${userText}</div>` : ''}
+          <div class="text-xs text-emerald-700 dark:text-emerald-300"><strong>ចម្លើយត្រឹមត្រូវ៖</strong> ${correctText}</div>
+          <div class="text-xs text-slate-600 dark:text-slate-300 pt-1 border-t border-slate-200/70 dark:border-slate-800 leading-relaxed">
+            <strong>💡 ពន្យល់៖</strong> ${q.explanation}
+          </div>
+        `;
+        list.appendChild(card);
+      });
+    }
+
+    function retryMissedOnly() {
+      const missed = session.questions.filter((q, i) => session.answers[i] !== q.correct);
+      if (missed.length > 0) startQuiz('wrong', missed);
+    }
+
+    function replayCurrentMode() {
+      startQuiz(session.mode);
+    }
+
+    // =========================================================================
+    // 8. KEYBOARD SHORTCUTS & GITHUB DOWNLOAD
+    // =========================================================================
+    document.addEventListener('keydown', (e) => {
+      const quizVisible = !document.getElementById('view-quiz').classList.contains('hidden');
+      const mapHidden = document.getElementById('modal-map').classList.contains('hidden');
+      if (!quizVisible || !mapHidden) return;
+
+      if (['1', '2', '3', '4'].includes(e.key)) {
+        handleSelectOption(parseInt(e.key, 10) - 1);
+      } else if (e.key === 'Enter' && session.answers[session.currentIdx] !== null) {
+        nextQuestion();
+      }
+    });
+
+    function downloadForGitHub() {
+      const htmlContent = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
+      const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'index.html';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast('📥 បានទាញយក index.html រួចរាល់! អាច Upload ចូល GitHub បានភ្លាម។');
+    }
+
+    // =========================================================================
+    // 9. INITIALIZE APP
+    // =========================================================================
+    window.onload = function () {
+      loadUserData();
+      applyTheme();
+      updateSoundUI();
+      renderDashboard();
+      updateGCS();
+    };
+  </script>
+
+</body></html>
